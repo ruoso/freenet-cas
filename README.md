@@ -51,6 +51,8 @@ freenet-cas get <root> --provider <reference> -o big.tar
 
 Back up the provider directory: it holds the keys, the receipts and the only durable copy of the blobs.
 
+A root is re-seeded at most once every two minutes, however many readers ask.
+
 `provider.key` is the provider's identity and cannot be replaced. A running provider does not need it, so move it off the server after `init`. It is needed again, with the provider stopped, for:
 
 ```sh
@@ -80,7 +82,9 @@ CI runs the first two. The end-to-end test uses nodes in local mode, so it does 
 ## Not done yet
 
 - Releasing a pin: the RFC does not define the request yet.
-- Deleting blobs whose receipts have expired. Disk use only grows.
+- Deleting blobs whose receipts have expired. Disk use only grows. The provider stops accepting blobs when less than 256 MiB would be left.
+- More than 1000 receipts per account. Expired and rejected ones count until the operator key is rotated, and new roots are no longer answered at the limit. The outbox contract needs to change to lift this.
+- Protection from strangers who fill an inbox shard with junk to crowd out other requests.
 - Telling a customer why a renewal was declined while the old receipt is still live. The client just times out.
 - Direct HTTPS fetch, blob kinds other than `blob/blake3`, and provider claims and terms in the descriptor.
 - Working on requests in parallel. One slow blob delays the rest of the inbox by up to `--timeout`.

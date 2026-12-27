@@ -13,10 +13,11 @@
 //! ```
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -32,13 +33,23 @@ use serde::{Deserialize, Serialize};
 use crate::{
     contracts::{self, contract_key},
     files,
-    node::Node,
+    node::{was_answered, Node},
     store::Store,
 };
 
 const DAY: u64 = 24 * 60 * 60;
 /// Each shard is a contract the provider's node must host.
 const MAX_SHARD_BITS: u8 = 8;
+/// Receipts one account can have. The outbox contract checks every signature on
+/// every change, and a node stops a contract that runs for 5 seconds. That is
+/// reached at several thousand receipts, after which the outbox is stuck.
+const MAX_RECEIPTS: usize = 1000;
+/// Beyond this many receipts new roots are no longer rejected in writing, so
+/// that rejections cannot use up the room for promises.
+const MAX_RECEIPTS_TO_REJECT: usize = MAX_RECEIPTS / 2;
+/// How long after re-seeding a root to ignore requests for it. Requests are
+/// free and anonymous, and each one makes us upload the whole root.
+const RESEED_COOLDOWN: Duration = Duration::from_secs(120);
 
 /// What the provider agreed with one customer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,8 +70,19 @@ pub struct Provider {
     operator_key: SigningKey,
     descriptor: DescriptorV1,
     store: Store,
+    memory: RefCell<Memory>,
     /// Held while this value lives, so two processes cannot share a directory.
     _lock: fs::File,
+}
+
+/// What a running provider remembers. Losing it costs only repeated work.
+#[derive(Default)]
+struct Memory {
+    /// Accounts whose published outbox has been merged into ours.
+    synced: HashSet<Bytes32>,
+    reseeded: HashMap<ContentId, Instant>,
+    /// Bytes each root and shape counts for.
+    sizes: HashMap<(ContentId, bool), u64>,
 }
 
 /// Create a provider directory with fresh keys.
@@ -183,7 +205,8 @@ pub fn reference(dir: &Path) -> Result<ProviderRef> {
 enum Refusal {
     /// The provider's decision, reported to the customer.
     Rejected(String),
-    /// Our own fault, such as a full disk. The request stays queued.
+    /// Not the customer's fault: a full disk, or a node that did not answer.
+    /// Gets no receipt. The customer asks again in the next epoch.
     Failed(anyhow::Error),
 }
 
@@ -191,6 +214,21 @@ impl<E: Into<anyhow::Error>> From<E> for Refusal {
     fn from(e: E) -> Self {
         Self::Failed(e.into())
     }
+}
+
+/// Whether an outbox has room for an answer about `root`.
+fn has_room(outbox: Option<&OutboxState>, root: &ContentId, status: &Status) -> bool {
+    let limit = match status {
+        Status::Held => MAX_RECEIPTS,
+        _ => MAX_RECEIPTS_TO_REJECT,
+    };
+    outbox.is_none_or(|o| o.receipts.len() < limit || o.receipt(root).is_some())
+}
+
+/// The shape to re-seed a root under. A manifest can also be pinned as a plain
+/// blob, by anyone with an account, and that must not hide its chunks.
+fn widest(shapes: impl Iterator<Item = Shape>) -> Option<Shape> {
+    shapes.reduce(|a, b| if a == Shape::Manifest { a } else { b })
 }
 
 fn reject<T>(reason: impl Into<String>) -> Result<T, Refusal> {
@@ -215,6 +253,7 @@ impl Provider {
             dir: dir.to_owned(),
             operator_key,
             descriptor,
+            memory: RefCell::default(),
             _lock: lock,
         };
         provider.adopt_outboxes()?;
@@ -226,11 +265,14 @@ impl Provider {
     }
 
     /// Sign receipts made under an earlier operator key again. Our own copies
-    /// are the authority; whatever the old key signed elsewhere is void.
+    /// are the authority; whatever the old key signed elsewhere is void. Only
+    /// live promises are carried over: a new operator replaces the published
+    /// outbox, which is the one chance to shorten it.
     fn adopt_outboxes(&self) -> Result<()> {
         for (path, outbox) in self.outboxes()? {
             if outbox.operator != self.descriptor.operator {
-                let receipts = outbox.receipts.into_iter();
+                let now = unix_now();
+                let receipts = outbox.receipts.into_iter().filter(|r| r.is_live(now));
                 let receipts = receipts.map(|r| r.sign(&self.operator_key)).collect();
                 let adopted = OutboxState::new(self.operator(), receipts);
                 files::write_atomic(&path, &to_canonical(&adopted))?;
@@ -299,14 +341,18 @@ impl Provider {
                 true,
             )
             .await?;
-        for shard in self.shards() {
-            self.publish_inbox(shard, control).await?;
-        }
-        for (_, outbox) in self.outboxes()? {
+        for (path, outbox) in self.outboxes()? {
             if let Some(receipt) = outbox.receipts.first() {
                 let account = receipt.account_id;
-                self.publish_outbox(&account, &outbox, control).await?;
+                // One account's outbox must not keep the others from service.
+                if let Err(e) = self.publish_outbox(&account, &outbox, control).await {
+                    tracing::error!("publishing {}: {e:#}", path.display());
+                }
             }
+        }
+        // Last, because a timeout above ends the subscriptions made so far.
+        for shard in self.shards() {
+            self.publish_inbox(shard, control).await?;
         }
         Ok(())
     }
@@ -377,16 +423,19 @@ impl Provider {
         }
 
         let accounts = load_accounts(&self.dir)?;
-        // Requests differing only in unused fields still mean one PUT.
-        let mut reseeded = HashSet::new();
         for entry in &inbox.entries {
+            let root = match entry {
+                InboxEntry::Pin(pin) => &pin.root,
+                InboxEntry::Reseed(request) => &request.root,
+            };
+            // A pin's signature does not name the shard, so a copy could be
+            // replayed on another one.
+            if root.shard(self.descriptor.shard_bits) != shard {
+                continue;
+            }
             match entry {
                 InboxEntry::Pin(pin) => self.serve_pin(pin, &accounts, control, data).await?,
-                InboxEntry::Reseed(request) => {
-                    if reseeded.insert(request.root.clone()) {
-                        self.serve_reseed(request, data).await?;
-                    }
-                }
+                InboxEntry::Reseed(request) => self.serve_reseed(request, data).await?,
             }
         }
 
@@ -417,15 +466,26 @@ impl Provider {
         };
         let id = account_id(&pin.account_pk);
         let root = pin.root();
+        self.sync_outbox(&id, data).await?;
         let outbox = self.load_outbox(&id)?;
         let current = outbox.as_ref().and_then(|o| o.receipt(&root.id));
 
         let (status, not_after) = match self.accept(pin, terms, outbox.as_ref(), data).await {
             Ok(()) => {
                 let lease = terms.lease_days.saturating_mul(DAY);
-                (Status::Held, unix_now().saturating_add(lease))
+                let not_after = unix_now().saturating_add(lease);
+                // Shorter terms apply to new promises, not to one already made.
+                let promised = current.filter(|r| r.is_live(unix_now()));
+                (
+                    Status::Held,
+                    promised.map_or(not_after, |r| r.not_after.max(not_after)),
+                )
             }
-            Err(Refusal::Failed(e)) => return Err(e.context(format!("storing {root}"))),
+            // Only this pin fails. Others, and readers, still get served.
+            Err(Refusal::Failed(e)) => {
+                tracing::error!("{account}: storing {root}: {e:#}");
+                return Ok(());
+            }
             // A bad renewal must not take back a promise already made.
             Err(Refusal::Rejected(reason)) if current.is_some_and(|r| r.is_live(unix_now())) => {
                 tracing::warn!("{account}: {root}: {reason}; keeping the current receipt");
@@ -434,6 +494,12 @@ impl Provider {
             Err(Refusal::Rejected(reason)) => (Status::Rejected { reason }, 0),
         };
         tracing::info!("{account}: {root}: {status:?}");
+        if !has_room(outbox.as_ref(), &root.id, &status) {
+            tracing::warn!(
+                "{account}: too many receipts to answer; rotating the operator key drops old ones"
+            );
+            return Ok(());
+        }
         let receipt = Receipt {
             version: VERSION,
             seq: current.map_or(0, |r| r.seq) + 1,
@@ -455,14 +521,53 @@ impl Provider {
             None => addition.clone(),
         };
         files::write_atomic(&self.outbox_path(&id), &to_canonical(&merged))?;
-        if known {
+        let published = if known {
             // `publish` PUT it when this connection started, or we did below.
             let params = self.outbox_params(&id).to_bytes();
             let key = contract_key(&Address::new(contracts::OUTBOX.hash(), &params));
             control.update(key, to_canonical(&addition)).await
         } else {
             self.publish_outbox(&id, &merged, control).await
+        };
+        match published {
+            Err(e) if was_answered(&e) => {
+                tracing::error!("{account}: publishing a receipt: {e:#}");
+                Ok(())
+            }
+            // Without an answer, reconnect and publish everything again.
+            result => result,
         }
+    }
+
+    /// Before answering an account for the first time, merge its published
+    /// outbox into ours. The two differ if this directory was restored from a
+    /// backup, and an answer must outrank what was published since.
+    async fn sync_outbox(&self, account_id: &Bytes32, data: &mut Node) -> Result<()> {
+        if self.memory.borrow().synced.contains(account_id) {
+            return Ok(());
+        }
+        let params = self.outbox_params(account_id).to_bytes();
+        let address = Address::new(contracts::OUTBOX.hash(), &params);
+        match get_state::<OutboxState>(data, &address, &params).await {
+            Ok(Some(published)) if published.operator == self.descriptor.operator => {
+                let ours = self.load_outbox(account_id)?;
+                let merged = match ours.clone() {
+                    Some(ours) => ours.merge(published),
+                    None => published,
+                };
+                if ours.as_ref() != Some(&merged) {
+                    tracing::warn!("recovered receipts published for an account but missing here");
+                    files::write_atomic(&self.outbox_path(account_id), &to_canonical(&merged))?;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("reading a published outbox: {e:#}");
+                return Ok(());
+            }
+        }
+        self.memory.borrow_mut().synced.insert(*account_id);
+        Ok(())
     }
 
     fn outbox_params(&self, account_id: &Bytes32) -> OutboxParams {
@@ -505,7 +610,8 @@ impl Provider {
             }
         }
 
-        // Stored only once it is known to fit the quota.
+        // Kept only if all of it arrives, is valid and fits the quota.
+        let mut staged = self.store.stage()?;
         let (bytes, stored) = self.obtain(&digest, data).await?;
         let manifest = match pin.shape {
             Shape::Blob => None,
@@ -519,20 +625,29 @@ impl Provider {
             return reject("over the account's storage limit");
         }
         if !stored {
-            self.store.put(&digest, &bytes)?;
+            staged.put(&digest, &bytes)?;
         }
         for (i, hash) in manifest
             .iter()
             .flat_map(|m| m.chunk_hashes.iter().enumerate())
         {
-            let (chunk, stored) = self.obtain(hash, data).await?;
-            if manifest.as_ref().map(|m| m.chunk_len(i)) != Some(chunk.len() as u64) {
+            // A manifest may list the same chunk more than once.
+            let (chunk, size) = match staged.size(hash) {
+                Some(size) => (None, size),
+                None => {
+                    let (chunk, stored) = self.obtain(hash, data).await?;
+                    let size = chunk.len() as u64;
+                    ((!stored).then_some(chunk), size)
+                }
+            };
+            if manifest.as_ref().map(|m| m.chunk_len(i)) != Some(size) {
                 return reject(format!("chunk {i} is not the length the manifest gives"));
             }
-            if !stored {
-                self.store.put(hash, &chunk)?;
+            if let Some(chunk) = chunk {
+                staged.put(hash, &chunk)?;
             }
         }
+        staged.commit()?;
         Ok(())
     }
 
@@ -546,16 +661,18 @@ impl Provider {
         match fetched {
             Ok(Some(bytes)) if blake3::hash(&bytes) == *digest => Ok((bytes, false)),
             Ok(_) => reject(format!("blob {} not found", hex::encode(digest))),
-            // One unresponsive blob must not hold up the whole inbox.
-            Err(e) => {
-                tracing::warn!("GET {}: {e:#}", hex::encode(digest));
-                reject(format!("blob {} not reachable", hex::encode(digest)))
-            }
+            Err(e) => Err(Refusal::Failed(
+                e.context(format!("GET {}", hex::encode(digest))),
+            )),
         }
     }
 
     /// Bytes a held root counts for.
     fn held_size(&self, root: &ContentId, shape: Shape) -> Result<u64> {
+        let key = (root.clone(), shape == Shape::Manifest);
+        if let Some(size) = self.memory.borrow().sizes.get(&key) {
+            return Ok(*size);
+        }
         let Some(digest) = root.as_blake3() else {
             return Ok(0);
         };
@@ -566,7 +683,9 @@ impl Provider {
             Shape::Blob => 0,
             Shape::Manifest => ManifestV1::decode(&bytes)?.total_size,
         };
-        Ok(bytes.len() as u64 + content)
+        let size = bytes.len() as u64 + content;
+        self.memory.borrow_mut().sizes.insert(key, size);
+        Ok(size)
     }
 
     /// PUT a root held under a live receipt back into the network.
@@ -582,10 +701,20 @@ impl Provider {
             id: request.root.clone(),
             shape,
         };
+        let recent = |at: &Instant| at.elapsed() < RESEED_COOLDOWN;
+        self.memory.borrow_mut().reseeded.retain(|_, at| recent(at));
+        if self.memory.borrow().reseeded.contains_key(&root.id) {
+            tracing::debug!("ignoring a repeated request for {root}");
+            return Ok(());
+        }
         tracing::info!("re-seeding {root}");
-        if let Err(e) = self.reseed(&root, data).await {
+        match self.reseed(&root, data).await {
+            Ok(()) => {
+                let done = (root.id, Instant::now());
+                self.memory.borrow_mut().reseeded.extend([done]);
+            }
             // Reported, not fatal: other requests in the batch still count.
-            tracing::error!("re-seeding {root}: {e:#}");
+            Err(e) => tracing::error!("re-seeding {root}: {e:#}"),
         }
         Ok(())
     }
@@ -613,11 +742,59 @@ impl Provider {
     /// The shape under which any account holds this root now.
     fn live_shape(&self, root: &ContentId) -> Result<Option<Shape>> {
         let now = unix_now();
-        for (_, outbox) in self.outboxes()? {
-            if let Some(r) = outbox.receipt(root).filter(|r| r.is_live(now)) {
-                return Ok(Some(r.shape));
-            }
+        let outboxes = self.outboxes()?;
+        let receipts = outboxes.iter().filter_map(|(_, o)| o.receipt(root));
+        Ok(widest(receipts.filter(|r| r.is_live(now)).map(|r| r.shape)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blob_pin_does_not_hide_a_manifest() {
+        use Shape::{Blob, Manifest};
+        for shapes in [[Blob, Manifest], [Manifest, Blob], [Manifest, Manifest]] {
+            assert_eq!(widest(shapes.into_iter()), Some(Manifest));
         }
-        Ok(None)
+        assert_eq!(widest([Blob, Blob].into_iter()), Some(Blob));
+        assert_eq!(widest([].into_iter()), None);
+    }
+
+    #[test]
+    fn rejections_leave_room_for_promises() {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let pk = public_key(&key);
+        let root = |i: usize| ContentId::blake3_of(&i.to_be_bytes());
+        let outbox = |n: usize| {
+            let receipt = |i| Receipt {
+                version: VERSION,
+                seq: 1,
+                provider_pk: pk,
+                account_id: account_id(&pk),
+                root: root(i),
+                shape: Shape::Blob,
+                label: String::new(),
+                not_after: 0,
+                status: Status::Held,
+                sig: Bytes64::new([0; 64]),
+            };
+            OutboxState::new(Operator::new(&key, 1, pk), (0..n).map(receipt).collect())
+        };
+        let rejected = Status::Rejected {
+            reason: String::new(),
+        };
+        let new = root(usize::MAX);
+        assert!(has_room(None, &new, &rejected));
+
+        let half = outbox(MAX_RECEIPTS_TO_REJECT);
+        assert!(!has_room(Some(&half), &new, &rejected));
+        assert!(has_room(Some(&half), &root(0), &rejected));
+        assert!(has_room(Some(&half), &new, &Status::Held));
+
+        let full = outbox(MAX_RECEIPTS);
+        assert!(!has_room(Some(&full), &new, &Status::Held));
+        assert!(has_room(Some(&full), &root(0), &Status::Held));
     }
 }

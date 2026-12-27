@@ -17,6 +17,7 @@ freenet-cas-types.workspace = true
 freenet-stdlib = { workspace = true, features = ["net"] }
 getrandom.workspace = true
 hex.workspace = true
+rustix = { version = "1", features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

@@ -42,6 +42,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     write().with_context(|| format!("writing {}", path.display()))
 }
 
+/// Move a file, replacing `to`. Durable once this returns.
+pub fn rename(from: &Path, to: &Path) -> Result<()> {
+    let rename = || {
+        fs::create_dir_all(parent(to))?;
+        fs::rename(from, to)?;
+        sync_dir(to)
+    };
+    rename().with_context(|| format!("moving {} to {}", from.display(), to.display()))
+}
+
 /// Read a file, or `None` if it does not exist.
 pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {

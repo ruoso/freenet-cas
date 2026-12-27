@@ -3,7 +3,8 @@
 #
 # Uploads and pins a small and a large file on one node, then moves to a second,
 # empty node, as if the network had evicted everything. The provider must
-# restore its contracts there and re-seed both files on request.
+# restore its contracts there and re-seed both files on request, whatever other
+# customers and strangers send it.
 #
 # FREENET names the node binary. The nodes use temporary directories and their
 # own ports (E2E_PORT and the next one), never the default node.
@@ -12,8 +13,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 freenet="${FREENET:-freenet}"
 port="${E2E_PORT:-17509}"
-cargo build -q --locked -j "${JOBS:-$(nproc)}" -p freenet-cas
+cargo build -q --locked -j "${JOBS:-$(nproc)}" -p freenet-cas --bins --examples
 cas="$PWD/target/debug/freenet-cas"
+hostile="$PWD/target/debug/examples/hostile"
 
 work="$(mktemp -d)"
 pids=()
@@ -90,6 +92,15 @@ expect_failure "$cas" put "$work/too-large" "${who[@]}" --wait 30
 grep -q "storage limit" "$work/unexpected.log"
 "$cas" pin "$small" "${who[@]}" --wait 30
 
+echo "== a rejected pin leaves nothing on disk; another customer pins the manifest as a blob"
+stored() { find "$work/provider/blobs" -type f | sort; }
+before="$(stored)"
+"$hostile" missing-chunk "$ref" "$work/account.key"
+[[ "$(stored)" == "$before" ]]
+other="$("$cas" new-account "$work/other.key")"
+"$cas" provider set-account "$work/provider" "$other" --max-bytes 1000
+"$cas" pin "blob:${large#manifest:}" --provider "$ref" --account "$work/other.key" --wait 30
+
 echo "== rotate the operator key, with the provider key kept elsewhere"
 kill "$provider_pid"
 wait "$provider_pid" 2>/dev/null || true
@@ -109,7 +120,17 @@ start_provider provider-2
 "$cas" status "$small" "${who[@]}"
 expect_failure "$cas" get "$small" -o "$work/none"
 [[ ! -e $work/none ]]
-"$cas" get "$small" --provider "$ref" --wait 30 | cmp - "$work/small"
+# A file where the provider wants a directory makes every new blob fail to store.
+touch "$work/provider/blobs/incoming"
+echo "no room for this" >"$work/unstorable"
+expect_failure "$cas" put "$work/unstorable" "${who[@]}" --wait 5
+grep -q "no answer" "$work/unexpected.log"
+"$hostile" cancel-reseed "$ref" "$small"
+for _ in $(seq 20); do
+  if "$cas" get "$small" -o "$work/small.back" 2>/dev/null; then break; fi
+  sleep 0.5
+done
+cmp "$work/small" "$work/small.back"
 "$cas" get "$large" --provider "$ref" --wait 30 -o "$work/large.back"
 cmp "$work/large" "$work/large.back"
 

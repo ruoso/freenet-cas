@@ -175,6 +175,12 @@ impl freenet_cas_client::Node for Node {
     }
 }
 
+/// Whether a request failed because the node answered it with an error, rather
+/// than because no answer came.
+pub fn was_answered(e: &anyhow::Error) -> bool {
+    e.is::<ClientError>()
+}
+
 fn is_connection_error(e: &ClientError) -> bool {
     matches!(
         e.kind(),
