@@ -175,15 +175,17 @@ fn encodings_are_stable() {
 #[test]
 fn manifest_layout_and_checks() {
     let m = ManifestV1::new(4, 6, vec![[1; 32], [2; 32]]).unwrap();
-    // freenet-git's ChunkedPackManifestV1: bincode 1, little endian.
+    // freenet-git's ChunkedPackManifestV1: bincode 1, little endian, with a
+    // length before each hash. freenet-git tests the match from its side.
     let expected = format!(
-        "01{}{}{}{}{}{}",
+        "01{}{}{}{}{len}{}{len}{}",
         "04000000",
         "0600000000000000",
         "02000000",
         "0200000000000000",
         "01".repeat(32),
-        "02".repeat(32)
+        "02".repeat(32),
+        len = "2000000000000000"
     );
     let bytes = m.encode();
     assert_eq!(hex::encode(&bytes), expected);

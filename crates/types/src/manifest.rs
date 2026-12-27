@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{ensure, Error},
-    Result, VERSION,
+    Bytes32, Result, VERSION,
 };
 
 /// 1 MiB, the same as freenet-git, so equal inputs give equal chunks.
@@ -18,7 +18,8 @@ pub struct ManifestV1 {
     pub chunk_size: u32,
     pub total_size: u64,
     pub chunk_count: u32,
-    pub chunk_hashes: Vec<[u8; 32]>,
+    /// Encoded as byte strings, so bincode writes a length before each one.
+    pub chunk_hashes: Vec<Bytes32>,
 }
 
 impl ManifestV1 {
@@ -33,7 +34,7 @@ impl ManifestV1 {
             chunk_size,
             total_size,
             chunk_count,
-            chunk_hashes,
+            chunk_hashes: chunk_hashes.into_iter().map(Bytes32::new).collect(),
         };
         manifest.validate()?;
         Ok(manifest)
