@@ -91,6 +91,9 @@ echo "== refuse what exceeds the quota; renew what is held"
 expect_failure "$cas" put "$work/too-large" "${who[@]}" --wait 30
 grep -q "storage limit" "$work/unexpected.log"
 "$cas" pin "$small" "${who[@]}" --wait 30
+"$cas" new-account "$work/stranger.key" >/dev/null
+expect_failure "$cas" pin "$small" --provider "$ref" --account "$work/stranger.key" --wait 3
+grep -q "no inbox for this account" "$work/unexpected.log"
 
 echo "== a rejected pin leaves nothing on disk; another customer pins the manifest as a blob"
 stored() { find "$work/provider/blobs" -type f | sort; }
@@ -131,7 +134,17 @@ for _ in $(seq 20); do
   sleep 0.5
 done
 cmp "$work/small" "$work/small.back"
-"$cas" get "$large" --provider "$ref" --wait 30 -o "$work/large.back"
+echo "== recover and renew while a stranger floods the re-seed queue"
+rm "$work/provider/blobs/incoming"
+"$hostile" flood "$ref" "$large" >"$work/flood.log" 2>&1 &
+pids+=($!)
+for _ in $(seq 100); do
+  if grep -q flooded "$work/flood.log"; then break; fi
+  sleep 0.1
+done
+"$cas" pin "$small" "${who[@]}" --wait 30
+"$cas" get "$large" --provider "$ref" --wait 60 -o "$work/large.back"
 cmp "$work/large" "$work/large.back"
+echo "batches flooded: $(grep -c flooded "$work/flood.log")"
 
 echo "== all good"

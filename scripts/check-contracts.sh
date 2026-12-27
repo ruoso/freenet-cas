@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fail if the checked-in contract artifacts are not what the sources build to.
-# The frozen blob contract has no source here; a test guards its hash instead.
+# The frozen contracts are not rebuilt; tests guard their hashes instead.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -10,7 +10,7 @@ artifacts=crates/freenet-cas/contracts
 scripts/build-contracts.sh
 
 status=0
-for name in descriptor inbox outbox; do
+for name in inbox outbox reseeds; do
   if ! cmp "target/contracts/$name.wasm" "$artifacts/$name.wasm"; then
     status=1
   fi

@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use freenet_cas_types::{
-    account_id, from_canonical, public_key, to_canonical, Bytes32, ContentId, ControlState,
-    DescriptorV1, InboxEntry, InboxParams, InboxState, OutboxParams, OutboxState, Pin, ProviderRef,
-    Receipt, Reseed, Root, SigningKey, Status,
+    account_id, from_canonical, public_key, to_canonical, Batch, Bytes32, ContentId, ControlState,
+    DescriptorV1, InboxParams, InboxState, Operator, OutboxParams, OutboxState, Pin, ProviderRef,
+    Receipt, Reseed, ReseedsParams, ReseedsState, Root, SigningKey, Status, Work, Worker,
+    MAX_RESEEDS,
 };
 use tokio::time::Instant;
 
@@ -24,6 +25,14 @@ pub const BLOB_BLAKE3_CODE: [u8; 32] = [
 const POLL: Duration = Duration::from_secs(1);
 /// How long to wait before repeating a re-seed request.
 const RESEED_AGAIN: Duration = Duration::from_secs(30);
+/// How long to look for an account's inbox, which appears soon after a running
+/// provider registers the account.
+const INBOX_WAIT: Duration = Duration::from_secs(15);
+/// log2 of the hashes to compute for a first re-seed request: milliseconds.
+const BASE_WORK: u32 = 12;
+/// Each further request doubles the work, up to `2^(BASE_WORK + MAX_EFFORT)`
+/// hashes: about a second.
+const MAX_EFFORT: u32 = 9;
 
 /// Where a contract lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,58 +90,55 @@ pub fn unix_now() -> u64 {
 /// A provider's verified descriptor, and the contracts it leads to.
 #[derive(Clone, Debug)]
 pub struct Provider {
+    provider_pk: Bytes32,
     descriptor: DescriptorV1,
 }
 
 impl Provider {
     /// Look up a provider, and check that it serves `blob/blake3`.
     pub async fn resolve(node: &mut impl Node, provider: &ProviderRef) -> Result<Self> {
-        let params = &provider.provider_pk[..];
-        let address = Address::new(provider.descriptor_code, params);
-        let descriptor: DescriptorV1 = get_state(node, &address, params)
+        let provider_pk = provider.provider_pk;
+        let address = Address::new(provider.descriptor_code, &provider_pk[..]);
+        let state = node
+            .get(&address)
             .await?
             .context("the provider's descriptor was not found")?;
+        let (_, descriptor) = DescriptorV1::open(&provider_pk, &state)?;
         ensure!(
             descriptor.blob_codes.contains(&BLOB_BLAKE3_CODE.into()),
             "the provider does not publish blobs of a kind this client can read"
         );
-        Ok(Self { descriptor })
+        Ok(Self {
+            provider_pk,
+            descriptor,
+        })
     }
 
-    fn inbox_address(&self, root: &ContentId) -> (Address, Vec<u8>) {
-        let params = InboxParams {
-            provider_pk: self.descriptor.provider_pk,
-            shard: root.shard(self.descriptor.shard_bits),
-        }
-        .to_bytes();
-        (Address::new(self.descriptor.inbox_code, &params), params)
-    }
-
-    async fn inbox(&self, node: &mut impl Node, root: &ContentId) -> Result<InboxState> {
-        let (address, params) = self.inbox_address(root);
-        let inbox: InboxState = get_state(node, &address, &params)
-            .await?
-            .context("the provider's inbox was not found")?;
+    fn check_operator(&self, operator: &Operator) -> Result<()> {
         ensure!(
-            !inbox.operator.is_retired_by(&self.descriptor.operator),
-            "the provider's inbox is still under a retired operator key; try again later"
+            !operator.is_retired_by(&self.descriptor.operator),
+            "the provider is still switching to a new operator key; try again later"
         );
-        Ok(inbox)
+        Ok(())
     }
 
-    async fn submit(
+    /// One page of an account's receipts. `None` if there is none, or if it was
+    /// signed by a retired key and so promises nothing.
+    async fn page(
         &self,
         node: &mut impl Node,
-        inbox: &InboxState,
-        entry: InboxEntry,
-    ) -> Result<()> {
-        let root = match &entry {
-            InboxEntry::Pin(p) => &p.root,
-            InboxEntry::Reseed(r) => &r.root,
-        };
-        let (address, _) = self.inbox_address(root);
-        let delta = InboxState::new(inbox.operator.clone(), inbox.epoch.clone(), vec![entry]);
-        node.update(&address, to_canonical(&delta)).await
+        account_id: &Bytes32,
+        page: u16,
+    ) -> Result<Option<OutboxState>> {
+        let params = OutboxParams {
+            provider_pk: self.provider_pk,
+            account_id: *account_id,
+            page,
+        }
+        .to_bytes();
+        let address = Address::new(self.descriptor.outbox_code, &params);
+        let page: Option<OutboxState> = get_state(node, &address, &params).await?;
+        Ok(page.filter(|p| !p.operator.is_retired_by(&self.descriptor.operator)))
     }
 
     /// The provider's current receipts for an account.
@@ -141,17 +147,12 @@ impl Provider {
         node: &mut impl Node,
         account_id: &Bytes32,
     ) -> Result<Vec<Receipt>> {
-        let params = OutboxParams {
-            provider_pk: self.descriptor.provider_pk,
-            account_id: *account_id,
+        let mut receipts = Vec::new();
+        for page in 0..1 << self.descriptor.outbox_bits {
+            let page = self.page(node, account_id, page).await?;
+            receipts.extend(page.into_iter().flat_map(|p| p.receipts));
         }
-        .to_bytes();
-        let address = Address::new(self.descriptor.outbox_code, &params);
-        let outbox: Option<OutboxState> = get_state(node, &address, &params).await?;
-        Ok(outbox
-            // Receipts signed by a retired key promise nothing.
-            .filter(|o| !o.operator.is_retired_by(&self.descriptor.operator))
-            .map_or_else(Vec::new, |o| o.receipts))
+        Ok(receipts)
     }
 
     /// The provider's current receipt for `root`, if any.
@@ -161,12 +162,14 @@ impl Provider {
         account_id: &Bytes32,
         root: &ContentId,
     ) -> Result<Option<Receipt>> {
-        let receipts = self.receipts(node, account_id).await?;
-        Ok(receipts.into_iter().find(|r| r.root == *root))
+        let page = root.shard(self.descriptor.outbox_bits);
+        let page = self.page(node, account_id, page).await?;
+        Ok(page.and_then(|p| p.receipt(root).cloned()))
     }
 
-    /// Ask the provider to hold `root`, or renew it, and wait for its new
-    /// receipt, which may be a rejection.
+    /// Ask the provider to hold `root`, or renew it, and wait for its answer.
+    /// That may be a rejection, or an unchanged receipt whose `note` says why it
+    /// was not renewed.
     pub async fn pin(
         &self,
         node: &mut impl Node,
@@ -174,55 +177,96 @@ impl Provider {
         root: &Root,
         wait: Duration,
     ) -> Result<Receipt> {
-        let deadline = Instant::now() + wait;
-        let id = account_id(&public_key(account));
-        let before = self
-            .receipt(node, &id, &root.id)
-            .await?
-            .map_or(0, |r| r.seq);
+        let started = Instant::now();
+        let deadline = started + wait;
+        let account_pk = public_key(account);
+        let id = account_id(&account_pk);
+        let params = InboxParams {
+            provider_pk: self.provider_pk,
+            account_pk,
+        }
+        .to_bytes();
+        let address = Address::new(self.descriptor.inbox_code, &params);
+        let page = root.id.shard(self.descriptor.outbox_bits);
+        // Any answer from now on is on a later page than this one.
+        let before = self.page(node, &id, page).await?.map_or(0, |p| p.seq);
         let mut asked_in = None;
         loop {
-            // An epoch can end before the provider has seen a late request, so
-            // ask again in each new epoch until an answer appears.
-            let inbox = self.inbox(node, &root.id).await?;
-            // Read after the inbox: the provider answers before it advances.
-            if let Some(r) = self.receipt(node, &id, &root.id).await? {
-                if r.seq > before {
-                    return Ok(r);
-                }
-            }
-            let batch = (inbox.operator.seq, inbox.epoch.epoch);
-            if asked_in != Some(batch) {
-                let pin = Pin::new(
-                    account,
-                    &self.descriptor.provider_pk,
-                    &inbox.operator.operator_pk,
-                    inbox.epoch.epoch,
-                    root,
-                    BLOB_BLAKE3_CODE.into(),
+            // A batch can end before the provider has seen a late request, so
+            // ask again in each new batch until an answer appears.
+            let Some(inbox) = get_state::<InboxState>(node, &address, &params).await? else {
+                ensure!(
+                    started.elapsed() < INBOX_WAIT.min(wait),
+                    "the provider has no inbox for this account; \
+                     it may not have registered the account"
                 );
-                self.submit(node, &inbox, InboxEntry::Pin(pin)).await?;
-                asked_in = Some(batch);
+                tokio::time::sleep(POLL).await;
+                continue;
+            };
+            self.check_operator(&inbox.batch.operator)?;
+            // Read after the inbox: the provider answers before it moves on.
+            let answer = self.page(node, &id, page).await?;
+            let answer = answer.as_ref().and_then(|p| p.receipt(&root.id));
+            if let Some(r) = answer.filter(|r| r.seq > before) {
+                return Ok(r.clone());
+            }
+            if asked_in.as_ref() != Some(&inbox.batch) {
+                let pin = Pin::new(account, &inbox.batch, root, BLOB_BLAKE3_CODE.into());
+                let delta = InboxState::new(inbox.batch.clone(), vec![pin]);
+                node.update(&address, to_canonical(&delta)).await?;
+                asked_in = Some(inbox.batch);
             }
             if Instant::now() >= deadline {
-                bail!(
-                    "no answer from the provider within {wait:?}; it may be offline, \
-                     not know this account, or have declined to renew a live receipt"
-                );
+                bail!("no answer from the provider within {wait:?}; it may be offline or busy");
             }
             tokio::time::sleep(POLL).await;
         }
     }
 
-    /// Ask the provider to PUT `root` back into the network.
-    async fn request_reseed(&self, node: &mut impl Node, root: &ContentId) -> Result<()> {
-        let inbox = self.inbox(node, root).await?;
-        let request = Reseed {
-            epoch: inbox.epoch.epoch,
-            root: root.clone(),
-            blob_code: BLOB_BLAKE3_CODE.into(),
-        };
-        self.submit(node, &inbox, InboxEntry::Reseed(request)).await
+    /// Ask the provider to PUT `root` back into the network. `effort` counts
+    /// earlier requests that had no effect.
+    async fn request_reseed(
+        &self,
+        node: &mut impl Node,
+        root: &ContentId,
+        effort: u32,
+    ) -> Result<()> {
+        let params = ReseedsParams {
+            provider_pk: self.provider_pk,
+            shard: root.shard(self.descriptor.reseeds_bits),
+        }
+        .to_bytes();
+        let address = Address::new(self.descriptor.reseeds_code, &params);
+        let blob_code = BLOB_BLAKE3_CODE.into();
+        let mut asked: Option<Batch> = None;
+        for effort in effort.. {
+            let queue: ReseedsState = get_state(node, &address, &params)
+                .await?
+                .context("the provider's re-seed queue was not found")?;
+            self.check_operator(&queue.batch.operator)?;
+            let queued = |r: &Reseed| r.root == *root && r.blob_code == blob_code;
+            // A new batch means the provider has dealt with the one we were in.
+            let done = asked.is_some_and(|batch| batch != queue.batch);
+            if done || queue.requests.iter().any(queued) || effort > MAX_EFFORT {
+                break;
+            }
+            // Crowded out, or not asked yet. The queue keeps the requests that
+            // took the most work.
+            let to_beat = queue
+                .requests
+                .get(MAX_RESEEDS - 1)
+                .map(|r| r.work(&queue.batch));
+            let nonce = find_nonce(&queue.batch, root, &blob_code, to_beat, effort).await;
+            let request = Reseed {
+                root: root.clone(),
+                blob_code,
+                nonce,
+            };
+            let delta = ReseedsState::new(queue.batch.clone(), vec![request]);
+            node.update(&address, to_canonical(&delta)).await?;
+            asked = Some(queue.batch);
+        }
+        Ok(())
     }
 
     /// Start restoring `root`. Try to read it, and call [`Restore::wait`] after
@@ -234,8 +278,34 @@ impl Provider {
             wait,
             deadline: None,
             asked: None,
+            requests: 0,
         }
     }
+}
+
+/// The best nonce found by trying `2^(BASE_WORK + effort)` of them, and more if
+/// that is not enough to beat `to_beat`.
+async fn find_nonce(
+    batch: &Batch,
+    root: &ContentId,
+    blob_code: &Bytes32,
+    to_beat: Option<Work>,
+    effort: u32,
+) -> u64 {
+    let worker = Worker::new(batch, root, blob_code);
+    let enough = 1 << (BASE_WORK + effort.min(MAX_EFFORT));
+    let mut best = (worker.work(0), 0);
+    for nonce in 1..1 << (BASE_WORK + MAX_EFFORT) {
+        if nonce >= enough && to_beat.is_none_or(|bound| best.0 < bound) {
+            break;
+        }
+        best = best.min((worker.work(nonce), nonce));
+        if nonce % 4096 == 0 {
+            // Keeps the node connection alive on a single-threaded runtime.
+            tokio::task::yield_now().await;
+        }
+    }
+    best.1
 }
 
 /// A root being restored. One request covers all its chunks.
@@ -247,6 +317,7 @@ pub struct Restore {
     /// Set on the first miss.
     deadline: Option<Instant>,
     asked: Option<Instant>,
+    requests: u32,
 }
 
 impl Restore {
@@ -263,7 +334,12 @@ impl Restore {
         );
         if self.asked.is_none_or(|at| at.elapsed() >= RESEED_AGAIN) {
             tracing::info!("asking the provider to re-seed");
-            self.provider.request_reseed(node, &self.root).await?;
+            // Each repeat works harder, in case others crowded the last one out.
+            let effort = self.requests.saturating_mul(3);
+            self.provider
+                .request_reseed(node, &self.root, effort.min(MAX_EFFORT))
+                .await?;
+            self.requests += 1;
             self.asked = Some(Instant::now());
         }
         tokio::time::sleep(POLL).await;
@@ -273,12 +349,17 @@ impl Restore {
 
 /// One line describing a receipt, for people.
 pub fn describe(receipt: &Receipt) -> String {
-    match &receipt.status {
+    let mut text = match receipt.status {
         Status::Held if receipt.is_live(unix_now()) => {
             format!("held until {} (Unix time)", receipt.not_after)
         }
         Status::Held => format!("expired at {} (Unix time)", receipt.not_after),
-        Status::Rejected { reason } => format!("rejected: {reason}"),
+        Status::Rejected => "rejected".to_owned(),
         Status::Released => "released".to_owned(),
+    };
+    if !receipt.note.is_empty() {
+        text.push_str(": ");
+        text.push_str(&receipt.note);
     }
+    text
 }

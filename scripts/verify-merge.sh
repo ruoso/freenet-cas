@@ -12,16 +12,19 @@ cargo run -q --locked -j "${JOBS:-$(nproc)}" -p freenet-cas-types \
   --example sample-states -- "$samples"
 
 pids=()
-for name in descriptor inbox outbox; do
+for name in inbox outbox reseeds signed-record-v1; do
   args=()
   for state in "$samples/$name"/*.state; do args+=(--state "$state"); done
+  for base in "$samples/$name"/*.base; do
+    [[ -e $base ]] && args+=(--transition "$base" "${base%.base}.result")
+  done
   RUST_LOG=error "$fdev" verify-merge --wasm "crates/freenet-cas/contracts/$name.wasm" \
     --params "$samples/$name/params" "${args[@]}" >"$samples/$name.log" 2>&1 &
   pids+=($!)
 done
 status=0
 for pid in "${pids[@]}"; do wait "$pid" || status=1; done
-for name in descriptor inbox outbox; do
+for name in inbox outbox reseeds signed-record-v1; do
   echo "== $name"
   cat "$samples/$name.log"
 done

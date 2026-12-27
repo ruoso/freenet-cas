@@ -37,8 +37,11 @@ fn check_laws<S: ControlState + PartialEq + Debug>(params: &S::Params, states: &
 }
 
 #[test]
-fn descriptor_laws() {
-    check_laws(&public_key(&provider()), &descriptors());
+fn signed_record_states_are_descriptors() {
+    let pk = public_key(&provider());
+    for state in records() {
+        DescriptorV1::open(&pk, &state).unwrap();
+    }
 }
 
 #[test]
@@ -47,129 +50,189 @@ fn inbox_laws() {
 }
 
 #[test]
+fn reseeds_laws() {
+    check_laws(&reseeds_params(), &reseed_queues());
+}
+
+#[test]
 fn outbox_laws() {
     check_laws(&outbox_params(), &outboxes());
 }
 
 #[test]
-fn new_epoch_discards_the_old_batch() {
-    let old = inbox(1, vec![pin(1, "a")]);
-    assert!(old.merge(inbox(2, vec![])).entries.is_empty());
-}
-
-#[test]
-fn new_operator_discards_the_old_batch() {
+fn a_new_batch_or_operator_discards_requests() {
+    let new = inbox(1, 2, &[]);
+    assert_eq!(inbox(1, 1, &["a"]).merge(new.clone()), new);
     // Even one with a higher epoch, or the same number.
     for epoch in [1, u64::MAX] {
-        let old = inbox(epoch, vec![reseed(epoch, "a")]);
-        let new = inbox_by(2, 1, vec![]);
-        assert_eq!(old.merge(new.clone()), new);
+        let new = inbox(2, 1, &[]);
+        assert_eq!(inbox(1, epoch, &["a"]).merge(new.clone()), new);
     }
 }
 
 #[test]
-fn signatures_do_not_transfer() {
-    // A pin copied to another provider.
-    let other = SigningKey::from_bytes(&[9; 32]);
-    let params = InboxParams {
-        provider_pk: public_key(&other),
-        shard: 0,
-    };
-    let other_operator = Operator::new(&other, 1, public_key(&operator_key(1)));
-    let epoch = SignedEpoch::new(&operator_key(1), params, 1);
-    let stolen = InboxState::new(other_operator, epoch, vec![pin(1, "a")]);
-    assert_eq!(stolen.verify(&params), Err(Error::BadSignature("pin")));
+fn a_full_queue_keeps_the_most_work_and_one_request_per_target() {
+    let flood = |n: u64| reseeds(1, 1, (0..n).map(|i| reseed(&i.to_string(), 0)).collect());
+    let full = flood(1000);
+    assert_eq!(full.requests.len(), MAX_RESEEDS);
+    let work = |r: &Reseed| r.work(&full.batch);
+    let to_beat = full.requests.last().map(work).unwrap();
 
-    // A pin replayed after the operator changed.
-    let replayed = inbox_by(2, 1, vec![pin(1, "a")]);
-    assert_eq!(
-        replayed.verify(&inbox_params()),
-        Err(Error::BadSignature("pin"))
-    );
+    let worker = Worker::new(&full.batch, &root("reader").id, &BLOB_CODE);
+    let nonce = (0..).find(|n| worker.work(*n) < to_beat).unwrap();
+    let request = reseed("reader", nonce);
+    assert_eq!(work(&request), worker.work(nonce));
+    let merged = full.clone().merge(reseeds(1, 1, vec![request.clone()]));
+    assert!(merged.requests.contains(&request));
 
-    // An operator the provider never named.
-    let mut forged = inbox(1, vec![]);
-    forged.operator = Operator::new(&other, 9, public_key(&operator_key(1)));
-    assert_eq!(
-        forged.verify(&inbox_params()),
-        Err(Error::BadSignature("operator"))
-    );
+    // Repeating one target does not take up more room.
+    let same = reseeds(1, 1, (0..1000).map(|n| reseed("a", n)).collect());
+    assert_eq!(same.requests.len(), 1);
 
-    // An epoch copied to another shard of the same provider.
-    let params = InboxParams {
-        shard: 1,
-        ..inbox_params()
-    };
-    assert_eq!(
-        inbox(5, vec![]).verify(&params),
-        Err(Error::BadSignature("epoch"))
-    );
-
-    // A receipt from a retired operator key.
-    let mut mixed = outbox(2, &[]);
-    mixed.receipts = outbox(1, &[("a", 1, Status::Held)]).receipts;
-    assert_eq!(
-        mixed.verify(&outbox_params()),
-        Err(Error::BadSignature("receipt"))
-    );
+    // Work done on one batch is worth nothing in the next.
+    let next = reseeds(1, 2, vec![]);
+    assert_ne!(request.work(&next.batch), work(&request));
 }
 
 #[test]
-fn tampering_is_rejected() {
+fn signatures_are_bound_to_where_they_belong() {
+    let bad = |what| Err(Error::BadSignature(what));
+    let stranger = SigningKey::from_bytes(&[9; 32]);
+
+    // Someone else's pin in a customer's inbox.
+    let mut forged = inbox(1, 1, &[]);
+    let pin = Pin::new(&stranger, &forged.batch, &root("a"), BLOB_CODE);
+    forged.pins.push(pin);
+    assert_eq!(forged.verify(&inbox_params()), bad("pin"));
+
+    // A pin replayed in a later batch, or after the operator changed.
+    for (op, epoch) in [(1, 2), (2, 1)] {
+        let mut replayed = inbox(op, epoch, &[]);
+        replayed.pins = inbox(1, 1, &["a"]).pins;
+        assert_eq!(replayed.verify(&inbox_params()), bad("pin"));
+    }
+
+    // A batch copied to another customer's inbox or another shard.
+    let elsewhere = InboxParams {
+        account_pk: public_key(&stranger),
+        ..inbox_params()
+    };
+    assert_eq!(inbox(1, 5, &[]).verify(&elsewhere), bad("inbox-batch"));
+    let elsewhere = ReseedsParams {
+        shard: 1,
+        ..reseeds_params()
+    };
+    let queue = reseeds(1, 5, vec![]);
+    assert_eq!(queue.verify(&elsewhere), bad("reseeds-batch"));
+
+    // An operator the provider never named.
+    let mut forged = inbox(1, 1, &[]);
+    forged.batch.operator = Operator::new(&stranger, 9, public_key(&operator_key(1)));
+    assert_eq!(forged.verify(&inbox_params()), bad("operator"));
+
+    // A page copied to another account or page number, or edited.
+    let page = outbox(1, 1, &[("a", Status::Held)]);
+    let elsewhere = OutboxParams {
+        page: 1,
+        ..outbox_params()
+    };
+    assert_eq!(page.verify(&elsewhere), bad("outbox"));
+    let mut edited = page.clone();
+    edited.receipts[0].not_after += 1;
+    assert_eq!(edited.verify(&outbox_params()), bad("outbox"));
+
+    // A descriptor signed by another key.
+    let state = descriptor().sign(&stranger, 1);
+    let opened = DescriptorV1::open(&public_key(&provider()), &state);
+    assert_eq!(opened, Err(Error::BadSignature("descriptor")));
+}
+
+#[test]
+fn malformed_states_are_rejected() {
+    let mut pins = inbox(1, 1, &["a", "b"]);
+    pins.pins.reverse();
+    assert!(pins.verify(&inbox_params()).is_err());
+
+    let mut requests = reseeds(1, 1, vec![reseed("a", 0), reseed("b", 0)]);
+    requests.requests.reverse();
+    assert!(requests.verify(&reseeds_params()).is_err());
+    requests.requests = vec![reseed("a", 0), reseed("a", 1)];
+    requests.requests.sort_by_key(|r| r.work(&requests.batch));
+    assert!(requests.verify(&reseeds_params()).is_err());
+
+    let names: Vec<_> = (0..=MAX_RECEIPTS).map(|i| i.to_string()).collect();
+    let page = |n: usize| {
+        let receipts: Vec<_> = names[..n].iter().map(|n| (&n[..], Status::Held)).collect();
+        outbox(1, 1, &receipts).verify(&outbox_params())
+    };
+    assert!(page(MAX_RECEIPTS).is_ok());
+    assert!(page(MAX_RECEIPTS + 1).is_err());
+}
+
+#[test]
+fn descriptors_open_and_report_unknown_versions() {
     let pk = public_key(&provider());
-    let mut d = descriptor(1, 0);
-    d.seq = 9;
-    assert_eq!(d.verify(&pk), Err(Error::BadSignature("descriptor")));
+    let state = descriptor().sign(&provider(), 3);
+    assert_eq!(DescriptorV1::open(&pk, &state), Ok((3, descriptor())));
 
-    let mut out_of_order = inbox(1, vec![pin(1, "a"), pin(1, "b")]);
-    out_of_order.entries.reverse();
-    assert!(out_of_order.verify(&inbox_params()).is_err());
-
-    let mut future = inbox(1, vec![]);
-    future.entries.push(reseed(2, "a"));
-    assert!(future.verify(&inbox_params()).is_err());
+    let future = DescriptorV1 {
+        version: 2,
+        ..descriptor()
+    };
+    let error = DescriptorV1::open(&pk, &future.sign(&provider(), 4)).unwrap_err();
+    assert!(error.to_string().contains("version"), "{error}");
 }
 
 #[test]
 fn only_canonical_encodings_are_accepted() {
-    let bytes = to_canonical(&descriptor(1, 0));
+    let page = outbox(1, 1, &[("a", Status::Held)]);
+    let bytes = to_canonical(&page);
     let mut trailing = bytes.clone();
     trailing.push(0);
-    assert_eq!(
-        from_canonical::<DescriptorV1>(&trailing),
-        Err(Error::NotCanonical)
-    );
+    let decoded = from_canonical::<OutboxState>(&trailing);
+    assert_eq!(decoded, Err(Error::NotCanonical));
     // ciborium alone writes fields in declaration order.
     let mut unsorted = Vec::new();
-    ciborium::into_writer(&descriptor(1, 0), &mut unsorted).unwrap();
+    ciborium::into_writer(&page, &mut unsorted).unwrap();
     assert_ne!(unsorted, bytes);
-    assert_eq!(
-        from_canonical::<DescriptorV1>(&unsorted),
-        Err(Error::NotCanonical)
-    );
+    let decoded = from_canonical::<OutboxState>(&unsorted);
+    assert_eq!(decoded, Err(Error::NotCanonical));
 }
 
-/// Byte-for-byte fixtures. A failure means the wire format changed.
+/// Test vectors for other implementations. A failure means the wire format
+/// changed; if that is intended, run with `UPDATE_VECTORS=1`.
 #[test]
-fn encodings_are_stable() {
-    let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
-    assert_eq!(
-        hex::encode(to_canonical(&ContentId::blake3([0xab; 32]))),
-        format!("a264616c676f181e666469676573745820{}", "ab".repeat(32))
-    );
-    let actual = [
-        hash(&to_canonical(&descriptor(1, 0))),
-        hash(&to_canonical(&inbox(1, vec![pin(1, "a"), reseed(1, "b")]))),
-        hash(&to_canonical(&outbox(1, &[("a", 1, Status::Held)]))),
+fn test_vectors() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors.txt");
+    let inbox = inbox(1, 1, &["a"]);
+    let queue = reseeds(1, 1, vec![reseed("a", 5)]);
+    let page = outbox(1, 1, &[("a", Status::Held)]);
+    let work = queue.requests[0].work(&queue.batch);
+    let vectors: [(&str, Vec<u8>); 15] = [
+        ("provider private key", provider().to_bytes().to_vec()),
+        ("operator private key", operator_key(1).to_bytes().to_vec()),
+        ("account private key", account().to_bytes().to_vec()),
+        ("content ID of the blob \"a\"", to_canonical(&root("a").id)),
+        ("Operator", to_canonical(&operator(1))),
+        ("DescriptorV1", to_canonical(&descriptor())),
+        ("descriptor state, seq 1", descriptor().sign(&provider(), 1)),
+        ("inbox params", inbox_params().to_bytes()),
+        ("Pin", to_canonical(&inbox.pins[0])),
+        ("InboxState", to_canonical(&inbox)),
+        ("re-seed queue params", reseeds_params().to_bytes()),
+        ("ReseedsState", to_canonical(&queue)),
+        ("work of its request", work.to_vec()),
+        ("outbox params", outbox_params().to_bytes()),
+        ("OutboxState", to_canonical(&page)),
     ];
-    assert_eq!(
-        actual,
-        [
-            "34acb696f0cf2d88b80390277b1f239a067d8e9ceabaf932d252cd419e1da3bf",
-            "c3e1af2d7109fa7d21dec0d3ed9863a33e85a1f2e998d5d148922d8d54481848",
-            "9f1fcf26e5ccf725a4f8ede4b144aeca4da333b1e79666dcbce348d1e54b47fc"
-        ]
-    );
+    let mut text = String::new();
+    for (name, bytes) in vectors {
+        text += &format!("{name}\n{}\n\n", hex::encode(bytes));
+    }
+    if std::env::var_os("UPDATE_VECTORS").is_some() {
+        std::fs::write(path, &text).unwrap();
+    }
+    assert_eq!(text, std::fs::read_to_string(path).unwrap());
 }
 
 #[test]

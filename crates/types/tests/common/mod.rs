@@ -26,127 +26,146 @@ pub fn root(name: &str) -> Root {
     }
 }
 
-pub fn descriptor(seq: u64, shard_bits: u8) -> DescriptorV1 {
+pub fn descriptor() -> DescriptorV1 {
     DescriptorV1 {
-        version: VERSION,
-        seq,
-        provider_pk: public_key(&provider()),
-        operator: operator(1),
         inbox_code: Bytes32::new([4; 32]),
-        shard_bits,
-        outbox_code: Bytes32::new([5; 32]),
+        reseeds_code: Bytes32::new([5; 32]),
+        reseeds_bits: 1,
+        outbox_code: Bytes32::new([6; 32]),
+        outbox_bits: 2,
         algos: vec![algo::BLAKE3],
-        blob_codes: vec![Bytes32::new([6; 32])],
+        blob_codes: vec![BLOB_CODE],
         claims: vec![Claim {
             id: "disk".into(),
             summary: "one disk".into(),
         }],
-        http: None,
         terms: Some("https://example.net/terms".into()),
-        extensions: Default::default(),
-        sig: Bytes64::new([0; 64]),
+        ..DescriptorV1::new(operator(1))
     }
-    .sign(&provider())
 }
+
+pub const BLOB_CODE: Bytes32 = Bytes32::new([7; 32]);
 
 pub fn inbox_params() -> InboxParams {
     InboxParams {
+        provider_pk: public_key(&provider()),
+        account_pk: public_key(&account()),
+    }
+}
+
+/// An inbox under operator `op`, holding pins for the named roots.
+pub fn inbox(op: u64, epoch: u64, names: &[&str]) -> InboxState {
+    let batch = inbox_params().batch(&operator_key(op), operator(op), epoch);
+    let pin = |name: &&str| Pin::new(&account(), &batch, &root(name), BLOB_CODE);
+    let pins = names.iter().map(pin).collect();
+    InboxState::new(batch, pins)
+}
+
+pub fn reseeds_params() -> ReseedsParams {
+    ReseedsParams {
         provider_pk: public_key(&provider()),
         shard: 0,
     }
 }
 
-pub fn pin(epoch: u64, name: &str) -> InboxEntry {
-    InboxEntry::Pin(Pin::new(
-        &account(),
-        &public_key(&provider()),
-        &public_key(&operator_key(1)),
-        epoch,
-        &root(name),
-        Bytes32::new([6; 32]),
-    ))
-}
-
-pub fn reseed(epoch: u64, name: &str) -> InboxEntry {
-    InboxEntry::Reseed(Reseed {
-        epoch,
+pub fn reseed(name: &str, nonce: u64) -> Reseed {
+    Reseed {
         root: root(name).id,
-        blob_code: Bytes32::new([6; 32]),
-    })
+        blob_code: BLOB_CODE,
+        nonce,
+    }
 }
 
-pub fn inbox(epoch: u64, entries: Vec<InboxEntry>) -> InboxState {
-    inbox_by(1, epoch, entries)
-}
-
-pub fn inbox_by(operator_seq: u64, epoch: u64, entries: Vec<InboxEntry>) -> InboxState {
-    let signed = SignedEpoch::new(&operator_key(operator_seq), inbox_params(), epoch);
-    InboxState::new(operator(operator_seq), signed, entries)
+pub fn reseeds(op: u64, epoch: u64, requests: Vec<Reseed>) -> ReseedsState {
+    let batch = reseeds_params().batch(&operator_key(op), operator(op), epoch);
+    ReseedsState::new(batch, requests)
 }
 
 pub fn outbox_params() -> OutboxParams {
     OutboxParams {
         provider_pk: public_key(&provider()),
         account_id: account_id(&public_key(&account())),
+        page: 0,
     }
 }
 
-pub fn outbox(operator_seq: u64, receipts: &[(&str, u64, Status)]) -> OutboxState {
-    let key = operator_key(operator_seq);
-    let receipts = receipts.iter().map(|(name, seq, status)| {
-        Receipt {
-            version: VERSION,
-            seq: *seq,
-            provider_pk: outbox_params().provider_pk,
-            account_id: outbox_params().account_id,
-            root: root(name).id,
-            shape: Shape::Blob,
-            label: "standard".into(),
-            not_after: 2_000_000_000,
-            status: status.clone(),
-            sig: Bytes64::new([0; 64]),
-        }
-        .sign(&key)
-    });
-    OutboxState::new(operator(operator_seq), receipts.collect())
-}
-
-pub fn descriptors() -> Vec<DescriptorV1> {
-    vec![
-        descriptor(1, 0),
-        descriptor(2, 0),
-        descriptor(2, 1),
-        descriptor(3, 0),
-    ]
+pub fn outbox(op: u64, seq: u64, receipts: &[(&str, Status)]) -> OutboxState {
+    let receipt = |(name, status): &(&str, Status)| Receipt {
+        root: root(name).id,
+        shape: Shape::Blob,
+        status: *status,
+        not_after: 2_000_000_000,
+        seq,
+        label: "standard".into(),
+        note: String::new(),
+    };
+    let receipts = receipts.iter().map(receipt).collect();
+    OutboxState::new(
+        &operator_key(op),
+        &outbox_params(),
+        operator(op),
+        seq,
+        receipts,
+    )
 }
 
 pub fn inboxes() -> Vec<InboxState> {
-    let many = |range: std::ops::Range<usize>| range.map(|i| reseed(2, &i.to_string())).collect();
+    let names: Vec<_> = (0..356).map(|i| i.to_string()).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
     vec![
-        inbox(1, vec![]),
-        inbox(1, vec![pin(1, "a"), reseed(1, "b")]),
-        inbox(1, vec![reseed(1, "b"), reseed(1, "c")]),
-        inbox(2, vec![pin(2, "a")]),
-        // Together these overflow the shard.
-        inbox(2, many(0..200)),
-        inbox(2, many(100..356)),
-        inbox(3, vec![]),
+        inbox(1, 1, &[]),
+        inbox(1, 1, &["a", "b"]),
+        inbox(1, 1, &["b", "c"]),
+        inbox(1, 2, &["a"]),
+        // Together these overflow the inbox.
+        inbox(1, 2, &names[..200]),
+        inbox(1, 2, &names[100..]),
+        inbox(1, 3, &[]),
         // A new operator restarts the epochs, reusing their numbers.
-        inbox_by(2, 1, vec![]),
-        inbox_by(2, 1, vec![reseed(1, "d")]),
+        inbox(2, 1, &[]),
+        inbox(2, 1, &["d"]),
+    ]
+}
+
+pub fn reseed_queues() -> Vec<ReseedsState> {
+    let many = |range: std::ops::Range<u64>, nonce| {
+        let request = |i: u64| reseed(&i.to_string(), nonce);
+        range.map(request).collect::<Vec<_>>()
+    };
+    vec![
+        reseeds(1, 1, vec![]),
+        reseeds(1, 1, vec![reseed("a", 0), reseed("b", 0)]),
+        // The same target with more or less work.
+        reseeds(1, 1, vec![reseed("a", 1), reseed("c", 0)]),
+        reseeds(1, 1, vec![reseed("a", 2)]),
+        // Together these overflow the shard, and improve on each other.
+        reseeds(1, 2, many(0..200, 0)),
+        reseeds(1, 2, many(100..356, 1)),
+        reseeds(1, 2, many(0..256, 2)),
+        reseeds(1, 3, vec![]),
+        reseeds(2, 1, vec![reseed("d", 0)]),
     ]
 }
 
 pub fn outboxes() -> Vec<OutboxState> {
-    let rejected = || Status::Rejected {
-        reason: "too large".into(),
-    };
+    use Status::*;
     vec![
-        outbox(1, &[]),
-        outbox(1, &[("a", 1, Status::Held)]),
-        outbox(1, &[("a", 1, rejected()), ("b", 1, Status::Held)]),
-        outbox(1, &[("a", 2, Status::Released), ("c", 1, Status::Held)]),
-        outbox(2, &[("b", 1, Status::Held)]),
-        outbox(2, &[("a", 3, Status::Held)]),
+        outbox(1, 1, &[]),
+        outbox(1, 2, &[("a", Held)]),
+        outbox(1, 2, &[("a", Rejected), ("b", Held)]),
+        outbox(1, 3, &[("c", Held)]),
+        outbox(2, 1, &[("b", Released)]),
+        outbox(2, 2, &[]),
+    ]
+}
+
+/// States of the signed-record contract.
+pub fn records() -> Vec<Vec<u8>> {
+    let other = DescriptorV1::new(operator(2));
+    vec![
+        descriptor().sign(&provider(), 1),
+        descriptor().sign(&provider(), 2),
+        other.sign(&provider(), 2),
+        other.sign(&provider(), 3),
     ]
 }

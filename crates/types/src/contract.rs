@@ -1,4 +1,4 @@
-//! Contract entry points shared by the three control contracts.
+//! Contract entry points shared by the control contracts.
 
 use freenet_stdlib::prelude::*;
 

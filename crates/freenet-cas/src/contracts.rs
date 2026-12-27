@@ -38,9 +38,10 @@ macro_rules! embed {
     };
 }
 
-embed!(DESCRIPTOR, "descriptor.wasm");
+embed!(SIGNED_RECORD, "signed-record-v1.wasm");
 embed!(INBOX, "inbox.wasm");
 embed!(OUTBOX, "outbox.wasm");
+embed!(RESEEDS, "reseeds.wasm");
 embed!(BLOB_BLAKE3, "blob-blake3-v1.wasm");
 
 /// The stdlib form of a contract address.
@@ -64,6 +65,15 @@ mod tests {
     #[test]
     fn blob_contract_is_the_frozen_binary() {
         assert_eq!(*BLOB_BLAKE3.hash(), freenet_cas_client::BLOB_BLAKE3_CODE);
+    }
+
+    /// Frozen too: its hash is part of every reference to a provider.
+    #[test]
+    fn signed_record_contract_is_the_frozen_binary() {
+        assert_eq!(
+            hex::encode(*SIGNED_RECORD.hash()),
+            "2f3b32eb0c5fe1b587766d21469b54b4ea0476699a8c9e45401bfb1d27a8118d"
+        );
     }
 
     #[test]

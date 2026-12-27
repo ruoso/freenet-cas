@@ -579,14 +579,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "freenet-cas-descriptor-contract"
-version = "0.1.0"
-dependencies = [
- "freenet-cas-types",
- "freenet-stdlib",
-]
-
-[[package]]
 name = "freenet-cas-inbox-contract"
 version = "0.1.0"
 dependencies = [
@@ -603,6 +595,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "freenet-cas-reseeds-contract"
+version = "0.1.0"
+dependencies = [
+ "freenet-cas-types",
+ "freenet-stdlib",
+]
+
+[[package]]
+name = "freenet-cas-signed-record"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "thiserror",
+]
+
+[[package]]
+name = "freenet-cas-signed-record-contract"
+version = "0.1.0"
+dependencies = [
+ "freenet-cas-signed-record",
+ "freenet-stdlib",
+]
+
+[[package]]
 name = "freenet-cas-types"
 version = "0.1.0"
 dependencies = [
@@ -611,6 +628,7 @@ dependencies = [
  "bs58",
  "ciborium",
  "ed25519-dalek",
+ "freenet-cas-signed-record",
  "freenet-stdlib",
  "hex",
  "serde",

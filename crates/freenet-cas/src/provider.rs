@@ -5,16 +5,16 @@
 //! ```text
 //! provider.key                identity; needed only by `init` and `sign`
 //! operator.key                signs epochs and receipts
-//! descriptor.cbor             signed descriptor, naming the operator key
+//! descriptor                  signed descriptor; names the operator key
 //! accounts.json               customers and their terms; edited while running
-//! epochs/<operator>/<shard>   last epoch of each inbox shard
-//! outboxes/<account_id>.cbor  receipts, as published
+//! epochs/<operator>/<queue>          last epoch of each inbox and re-seed queue
+//! outboxes/<account_id>.<page>.cbor  receipts, as published
 //! blobs/                      the canonical copies
 //! ```
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -23,15 +23,15 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use freenet_cas_client::{get_state, unix_now, Address};
 use freenet_cas_types::{
-    account_id, algo, from_canonical, public_key, to_canonical, Bytes32, Bytes64, ContentId,
-    ControlState, DescriptorV1, InboxEntry, InboxParams, InboxState, ManifestV1, Operator,
-    OutboxParams, OutboxState, Pin, ProviderRef, Receipt, Reseed, Root, Shape, SignedEpoch,
-    SigningKey, Status, MAX_TEXT_BYTES, VERSION,
+    account_id, algo, from_canonical, public_key, to_canonical, Batch, Bytes32, ContentId,
+    ControlState, DescriptorV1, InboxParams, InboxState, ManifestV1, Operator, OutboxParams,
+    OutboxState, Pin, ProviderRef, Receipt, Reseed, ReseedsParams, ReseedsState, Root, Shape,
+    SigningKey, Status, MAX_RECEIPTS, MAX_TEXT_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    contracts::{self, contract_key},
+    contracts::{self, contract_key, Code},
     files,
     node::{was_answered, Node},
     store::Store,
@@ -40,13 +40,17 @@ use crate::{
 const DAY: u64 = 24 * 60 * 60;
 /// Each shard is a contract the provider's node must host.
 const MAX_SHARD_BITS: u8 = 8;
-/// Receipts one account can have. The outbox contract checks every signature on
-/// every change, and a node stops a contract that runs for 5 seconds. That is
-/// reached at several thousand receipts, after which the outbox is stuck.
-const MAX_RECEIPTS: usize = 1000;
-/// Beyond this many receipts new roots are no longer rejected in writing, so
-/// that rejections cannot use up the room for promises.
-const MAX_RECEIPTS_TO_REJECT: usize = MAX_RECEIPTS / 2;
+const MAX_PAGE_BITS: u8 = 8;
+/// Roots held per outbox page. The rest is for other answers, so that a customer
+/// at the limit can still be told so.
+const MAX_HELD: usize = MAX_RECEIPTS / 4 * 3;
+/// How long to keep receipts that promise nothing, for the customer to see.
+const KEEP_ANSWERS: u64 = 7 * DAY;
+/// Longest time to spend on one queue before turning to the others. Requests not
+/// reached by then are dropped, and their senders repeat them.
+const TURN: Duration = Duration::from_secs(60);
+/// How long a finished answer may wait for others to be published with it.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 /// How long after re-seeding a root to ignore requests for it. Requests are
 /// free and anonymous, and each one makes us upload the whole root.
 const RESEED_COOLDOWN: Duration = Duration::from_secs(120);
@@ -65,11 +69,17 @@ pub struct Terms {
 /// Accounts by base58 public key.
 type Accounts = BTreeMap<String, Terms>;
 
+/// An outbox page: account ID and page number.
+type PageKey = (Bytes32, u16);
+
 pub struct Provider {
     dir: PathBuf,
+    provider_pk: Bytes32,
     operator_key: SigningKey,
     descriptor: DescriptorV1,
     store: Store,
+    /// Our own outbox pages. Also on disk, and written there first.
+    pages: RefCell<BTreeMap<PageKey, OutboxState>>,
     memory: RefCell<Memory>,
     /// Held while this value lives, so two processes cannot share a directory.
     _lock: fs::File,
@@ -78,23 +88,26 @@ pub struct Provider {
 /// What a running provider remembers. Losing it costs only repeated work.
 #[derive(Default)]
 struct Memory {
-    /// Accounts whose published outbox has been merged into ours.
-    synced: HashSet<Bytes32>,
     reseeded: HashMap<ContentId, Instant>,
-    /// Bytes each root and shape counts for.
+    /// Bytes each root counts for, as a manifest or as a blob.
     sizes: HashMap<(ContentId, bool), u64>,
 }
 
 /// Create a provider directory with fresh keys.
-pub fn init(dir: &Path, shard_bits: u8) -> Result<()> {
+pub fn init(dir: &Path, shard_bits: u8, page_bits: u8) -> Result<()> {
     ensure!(
         shard_bits <= MAX_SHARD_BITS,
         "shard_bits must be at most {MAX_SHARD_BITS}"
     );
+    ensure!(
+        page_bits <= MAX_PAGE_BITS,
+        "page_bits must be at most {MAX_PAGE_BITS}"
+    );
     let key = files::create_key(&dir.join("provider.key"))?;
     let operator_key = files::create_key(&dir.join("operator.key"))?;
     let operator = Operator::new(&key, 1, public_key(&operator_key));
-    save_descriptor(dir, &describe(&key, operator, 1, shard_bits))
+    let descriptor = describe(operator, shard_bits, page_bits);
+    save_descriptor(dir, &key, 1, &descriptor)
 }
 
 /// Sign what a running provider cannot: a descriptor for this release's
@@ -102,10 +115,10 @@ pub fn init(dir: &Path, shard_bits: u8) -> Result<()> {
 /// that was interrupted.
 pub fn sign(dir: &Path, provider_key: &Path, rotate: bool) -> Result<()> {
     let _lock = lock(dir)?;
-    let saved = load_descriptor(dir)?;
+    let (provider_pk, seq, saved) = load_descriptor(dir)?;
     let key = files::read_key(provider_key)?;
     ensure!(
-        public_key(&key) == saved.provider_pk,
+        public_key(&key) == provider_pk,
         "{} is not this provider's key",
         provider_key.display()
     );
@@ -121,45 +134,57 @@ pub fn sign(dir: &Path, provider_key: &Path, rotate: bool) -> Result<()> {
     } else {
         Operator::new(&key, saved.operator.seq + 1, operator_pk)
     };
-    if describe(&key, operator.clone(), saved.seq, saved.shard_bits) == saved {
+    let next = describe(operator, saved.reseeds_bits, saved.outbox_bits);
+    if next == saved {
         return Ok(());
     }
-    let next = describe(&key, operator, saved.seq + 1, saved.shard_bits);
-    save_descriptor(dir, &next)
+    save_descriptor(dir, &key, seq + 1, &next)
 }
 
-fn describe(key: &SigningKey, operator: Operator, seq: u64, shard_bits: u8) -> DescriptorV1 {
+fn describe(operator: Operator, reseeds_bits: u8, outbox_bits: u8) -> DescriptorV1 {
     DescriptorV1 {
-        version: VERSION,
-        seq,
-        provider_pk: public_key(key),
-        operator,
         inbox_code: contracts::INBOX.hash(),
-        shard_bits,
+        reseeds_code: contracts::RESEEDS.hash(),
+        reseeds_bits,
         outbox_code: contracts::OUTBOX.hash(),
+        outbox_bits,
         algos: vec![algo::BLAKE3],
         blob_codes: vec![contracts::BLOB_BLAKE3.hash()],
-        claims: Vec::new(),
-        http: None,
-        terms: None,
-        extensions: BTreeMap::new(),
-        sig: Bytes64::new([0; 64]),
+        ..DescriptorV1::new(operator)
     }
-    .sign(key)
 }
 
-fn save_descriptor(dir: &Path, descriptor: &DescriptorV1) -> Result<()> {
-    files::write_atomic(&dir.join("descriptor.cbor"), &to_canonical(descriptor))
+/// The file holds the public key followed by the contract state.
+fn save_descriptor(
+    dir: &Path,
+    key: &SigningKey,
+    seq: u64,
+    descriptor: &DescriptorV1,
+) -> Result<()> {
+    let state = descriptor.sign(key, seq);
+    files::write_atomic(
+        &dir.join("descriptor"),
+        &[&public_key(key)[..], &state].concat(),
+    )
 }
 
-fn load_descriptor(dir: &Path) -> Result<DescriptorV1> {
-    let bytes = files::read_optional(&dir.join("descriptor.cbor"))?.with_context(|| {
+fn read_descriptor(dir: &Path) -> Result<(Bytes32, Vec<u8>)> {
+    let bytes = files::read_optional(&dir.join("descriptor"))?.with_context(|| {
         format!(
             "{} is not a provider directory; run `provider init` first",
             dir.display()
         )
     })?;
-    Ok(from_canonical(&bytes)?)
+    let (pk, state) = bytes
+        .split_first_chunk::<32>()
+        .context("the descriptor file is damaged")?;
+    Ok((Bytes32::new(*pk), state.to_vec()))
+}
+
+fn load_descriptor(dir: &Path) -> Result<(Bytes32, u64, DescriptorV1)> {
+    let (provider_pk, state) = read_descriptor(dir)?;
+    let (seq, descriptor) = DescriptorV1::open(&provider_pk, &state)?;
+    Ok((provider_pk, seq, descriptor))
 }
 
 /// Keep other processes out of `dir` while the returned file is open.
@@ -173,8 +198,7 @@ fn lock(dir: &Path) -> Result<fs::File> {
 /// Add an account, or change its terms. A running provider picks it up.
 pub fn set_account(dir: &Path, account_pk: &str, terms: Terms) -> Result<()> {
     load_descriptor(dir)?;
-    let decoded = bs58::decode(account_pk).into_vec().unwrap_or_default();
-    ensure!(decoded.len() == 32, "{account_pk} is not an account key");
+    parse_account(account_pk)?;
     ensure!(
         terms.label.len() <= MAX_TEXT_BYTES,
         "the label must be at most {MAX_TEXT_BYTES} bytes"
@@ -184,6 +208,14 @@ pub fn set_account(dir: &Path, account_pk: &str, terms: Terms) -> Result<()> {
     let mut json = serde_json::to_vec_pretty(&accounts)?;
     json.push(b'\n');
     files::write_atomic(&dir.join("accounts.json"), &json)
+}
+
+fn parse_account(text: &str) -> Result<Bytes32> {
+    let decoded = bs58::decode(text).into_vec().unwrap_or_default();
+    let pk: [u8; 32] = decoded
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{text} is not an account key"))?;
+    Ok(Bytes32::new(pk))
 }
 
 fn load_accounts(dir: &Path) -> Result<Accounts> {
@@ -196,8 +228,8 @@ fn load_accounts(dir: &Path) -> Result<Accounts> {
 /// The text a provider gives its customers.
 pub fn reference(dir: &Path) -> Result<ProviderRef> {
     Ok(ProviderRef {
-        provider_pk: load_descriptor(dir)?.provider_pk,
-        descriptor_code: contracts::DESCRIPTOR.hash(),
+        provider_pk: read_descriptor(dir)?.0,
+        descriptor_code: contracts::SIGNED_RECORD.hash(),
     })
 }
 
@@ -206,7 +238,7 @@ enum Refusal {
     /// The provider's decision, reported to the customer.
     Rejected(String),
     /// Not the customer's fault: a full disk, or a node that did not answer.
-    /// Gets no receipt. The customer asks again in the next epoch.
+    /// Gets no receipt. The customer asks again in the next batch.
     Failed(anyhow::Error),
 }
 
@@ -216,13 +248,20 @@ impl<E: Into<anyhow::Error>> From<E> for Refusal {
     }
 }
 
-/// Whether an outbox has room for an answer about `root`.
-fn has_room(outbox: Option<&OutboxState>, root: &ContentId, status: &Status) -> bool {
-    let limit = match status {
-        Status::Held => MAX_RECEIPTS,
-        _ => MAX_RECEIPTS_TO_REJECT,
-    };
-    outbox.is_none_or(|o| o.receipts.len() < limit || o.receipt(root).is_some())
+/// Put an answer on a page, making room for it by dropping old answers that
+/// promise nothing.
+fn record(receipts: &mut Vec<Receipt>, receipt: Receipt, now: u64) {
+    receipts.retain(|r| {
+        r.root != receipt.root && (r.is_live(now) || r.not_after.saturating_add(KEEP_ANSWERS) > now)
+    });
+    while receipts.len() >= MAX_RECEIPTS {
+        let dead = receipts.iter().enumerate().filter(|(_, r)| !r.is_live(now));
+        let Some((oldest, _)) = dead.min_by_key(|(_, r)| r.not_after) else {
+            break;
+        };
+        receipts.swap_remove(oldest);
+    }
+    receipts.push(receipt);
 }
 
 /// The shape to re-seed a root under. A manifest can also be pinned as a plain
@@ -238,60 +277,84 @@ fn reject<T>(reason: impl Into<String>) -> Result<T, Refusal> {
 impl Provider {
     pub fn open(dir: &Path) -> Result<Self> {
         let lock = lock(dir)?;
-        let descriptor = load_descriptor(dir)?;
+        let (provider_pk, _, descriptor) = load_descriptor(dir)?;
         let operator_key = files::read_key(&dir.join("operator.key"))?;
+        let expected = describe(
+            descriptor.operator.clone(),
+            descriptor.reseeds_bits,
+            descriptor.outbox_bits,
+        );
         ensure!(
-            public_key(&operator_key) == descriptor.operator.operator_pk
-                && descriptor.inbox_code == contracts::INBOX.hash()
-                && descriptor.outbox_code == contracts::OUTBOX.hash(),
+            public_key(&operator_key) == descriptor.operator.operator_pk && descriptor == expected,
             "the descriptor does not match the operator key or this release's contracts; \
              run `provider sign`"
         );
-        fs::create_dir_all(dir.join("outboxes"))?;
         let provider = Self {
             store: Store::new(dir.join("blobs")),
             dir: dir.to_owned(),
+            provider_pk,
             operator_key,
             descriptor,
+            pages: RefCell::default(),
             memory: RefCell::default(),
             _lock: lock,
         };
-        provider.adopt_outboxes()?;
+        provider.load_pages()?;
         Ok(provider)
     }
 
-    fn operator(&self) -> Operator {
-        self.descriptor.operator.clone()
-    }
-
-    /// Sign receipts made under an earlier operator key again. Our own copies
-    /// are the authority; whatever the old key signed elsewhere is void. Only
-    /// live promises are carried over: a new operator replaces the published
-    /// outbox, which is the one chance to shorten it.
-    fn adopt_outboxes(&self) -> Result<()> {
-        for (path, outbox) in self.outboxes()? {
-            if outbox.operator != self.descriptor.operator {
-                let now = unix_now();
-                let receipts = outbox.receipts.into_iter().filter(|r| r.is_live(now));
-                let receipts = receipts.map(|r| r.sign(&self.operator_key)).collect();
-                let adopted = OutboxState::new(self.operator(), receipts);
-                files::write_atomic(&path, &to_canonical(&adopted))?;
+    /// Read our outbox pages. Pages made under an earlier operator key are signed
+    /// again. Our own copies are the authority; whatever the old key signed
+    /// elsewhere is void.
+    fn load_pages(&self) -> Result<()> {
+        fs::create_dir_all(self.dir.join("outboxes"))?;
+        for entry in fs::read_dir(self.dir.join("outboxes"))? {
+            let path = entry?.path();
+            let Some(key) = parse_page_name(&path) else {
+                continue;
+            };
+            let page: OutboxState = from_canonical(&fs::read(&path)?)
+                .with_context(|| format!("reading {}", path.display()))?;
+            if page.operator == self.descriptor.operator {
+                self.pages.borrow_mut().insert(key, page);
+            } else {
+                self.save_page(&key, page.seq + 1, page.receipts)?;
             }
         }
         Ok(())
     }
 
-    fn outboxes(&self) -> Result<Vec<(PathBuf, OutboxState)>> {
-        let mut outboxes = Vec::new();
-        for entry in fs::read_dir(self.dir.join("outboxes"))? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "cbor") {
-                let outbox = from_canonical(&fs::read(&path)?)
-                    .with_context(|| format!("reading {}", path.display()))?;
-                outboxes.push((path, outbox));
-            }
+    /// Sign a page, and store it on disk and in memory.
+    fn save_page(&self, key: &PageKey, seq: u64, receipts: Vec<Receipt>) -> Result<OutboxState> {
+        let page = OutboxState::new(
+            &self.operator_key,
+            &self.page_params(key),
+            self.descriptor.operator.clone(),
+            seq,
+            receipts,
+        );
+        self.keep_page(key, page.clone())?;
+        Ok(page)
+    }
+
+    fn keep_page(&self, key: &PageKey, page: OutboxState) -> Result<()> {
+        let name = format!("{}.{}.cbor", hex::encode(&key.0[..]), key.1);
+        let path = self.dir.join("outboxes").join(name);
+        files::write_atomic(&path, &to_canonical(&page))?;
+        self.pages.borrow_mut().insert(*key, page);
+        Ok(())
+    }
+
+    fn page_params(&self, (account_id, page): &PageKey) -> OutboxParams {
+        OutboxParams {
+            provider_pk: self.provider_pk,
+            account_id: *account_id,
+            page: *page,
         }
-        Ok(outboxes)
+    }
+
+    fn page_keys(&self, account_id: Bytes32) -> impl Iterator<Item = PageKey> {
+        (0..1 << self.descriptor.outbox_bits).map(move |page| (account_id, page))
     }
 
     /// Serve until the process is stopped, reconnecting after failures.
@@ -313,279 +376,282 @@ impl Provider {
         // out and drop their connection, go through `data`.
         let mut control = Node::new(url, timeout);
         let mut data = Node::new(url, timeout);
-        self.publish(&mut control).await?;
+        // PUT every control contract and subscribe to it. This also restores
+        // what the network dropped while the provider was away.
+        let (_, descriptor) = read_descriptor(&self.dir)?;
+        let contract = contracts::SIGNED_RECORD.with_params(self.provider_pk.to_vec());
+        control.put(contract, descriptor, true).await?;
+        for shard in self.shards() {
+            self.publish_queue(&self.reseeds(shard), &mut control)
+                .await?;
+        }
+        let keys: Vec<_> = self.pages.borrow().keys().copied().collect();
+        for key in keys {
+            self.publish_page(&key, &mut control).await?;
+        }
+        let mut published = HashSet::new();
+        self.publish_accounts(&mut published, &mut control).await?;
         tracing::info!("serving");
         loop {
-            for shard in self.shards() {
-                self.serve_shard(shard, &mut control, &mut data).await?;
+            self.publish_accounts(&mut published, &mut control).await?;
+            self.serve_reseeds(&mut control, &mut data).await?;
+            for (name, terms) in load_accounts(&self.dir)? {
+                if let Ok(account_pk) = parse_account(&name) {
+                    self.serve_inbox(&account_pk, &terms, &mut control, &mut data)
+                        .await?;
+                    // Readers do not wait for every customer's turn.
+                    self.serve_reseeds(&mut control, &mut data).await?;
+                }
             }
             control.wait_for_change(interval).await?;
         }
     }
 
     fn shards(&self) -> std::ops::Range<u16> {
-        0..1 << self.descriptor.shard_bits
+        0..1 << self.descriptor.reseeds_bits
     }
 
-    fn provider_pk(&self) -> Bytes32 {
-        self.descriptor.provider_pk
-    }
-
-    /// PUT every control contract and subscribe to it. This also restores
-    /// contracts the network dropped while the provider was away.
-    async fn publish(&self, control: &mut Node) -> Result<()> {
-        control
-            .put(
-                contracts::DESCRIPTOR.with_params(self.provider_pk().to_vec()),
-                to_canonical(&self.descriptor),
-                true,
-            )
-            .await?;
-        for (path, outbox) in self.outboxes()? {
-            if let Some(receipt) = outbox.receipts.first() {
-                let account = receipt.account_id;
-                // One account's outbox must not keep the others from service.
-                if let Err(e) = self.publish_outbox(&account, &outbox, control).await {
-                    tracing::error!("publishing {}: {e:#}", path.display());
+    /// Set up contracts for accounts added since the last call.
+    async fn publish_accounts(
+        &self,
+        published: &mut HashSet<String>,
+        control: &mut Node,
+    ) -> Result<()> {
+        for name in load_accounts(&self.dir)?.into_keys() {
+            if !published.insert(name.clone()) {
+                continue;
+            }
+            let account_pk = match parse_account(&name) {
+                Ok(pk) => pk,
+                Err(e) => {
+                    tracing::error!("accounts.json: {e}");
+                    continue;
+                }
+            };
+            for key in self.page_keys(account_id(&account_pk)) {
+                if !self.pages.borrow().contains_key(&key) {
+                    self.save_page(&key, 1, Vec::new())?;
+                    self.publish_page(&key, control).await?;
                 }
             }
-        }
-        // Last, because a timeout above ends the subscriptions made so far.
-        for shard in self.shards() {
-            self.publish_inbox(shard, control).await?;
+            // Last, so that a customer who finds the inbox finds the rest.
+            self.publish_queue(&self.inbox(&account_pk), control)
+                .await?;
         }
         Ok(())
     }
 
-    fn inbox_params(&self, shard: u16) -> InboxParams {
-        InboxParams {
-            provider_pk: self.provider_pk(),
-            shard,
+    /// PUT a page. A page the node refuses must not keep others from service.
+    async fn publish_page(&self, key: &PageKey, control: &mut Node) -> Result<()> {
+        let page = self.pages.borrow().get(key).map(to_canonical);
+        let Some(page) = page else { return Ok(()) };
+        let contract = contracts::OUTBOX.with_params(self.page_params(key).to_bytes());
+        tolerate(control.put(contract, page, true).await)
+    }
+
+    /// Take over an account's published pages where they are newer than ours,
+    /// which happens if this directory was restored from a backup.
+    async fn refresh_pages(&self, account_id: Bytes32, control: &mut Node) -> Result<()> {
+        for key in self.page_keys(account_id) {
+            let params = self.page_params(&key).to_bytes();
+            let address = Address::new(contracts::OUTBOX.hash(), &params);
+            let Some(theirs) = get_state::<OutboxState>(control, &address, &params).await? else {
+                self.publish_page(&key, control).await?;
+                continue;
+            };
+            let ours = self.pages.borrow().get(&key).map(|p| p.seq);
+            if theirs.operator == self.descriptor.operator && ours < Some(theirs.seq) {
+                tracing::warn!("recovering a published outbox page newer than our own");
+                self.keep_page(&key, theirs)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn inbox(&self, account_pk: &Bytes32) -> Queue {
+        let params = InboxParams {
+            provider_pk: self.provider_pk,
+            account_pk: *account_pk,
+        };
+        let (key, operator) = (self.operator_key.clone(), self.descriptor.operator.clone());
+        Queue {
+            name: hex::encode(&account_id(account_pk)[..]),
+            code: &contracts::INBOX,
+            params: params.to_bytes(),
+            empty: Box::new(move |epoch| {
+                let batch = params.batch(&key, operator.clone(), epoch);
+                to_canonical(&InboxState::new(batch, Vec::new()))
+            }),
         }
     }
 
-    async fn publish_inbox(&self, shard: u16, control: &mut Node) -> Result<()> {
-        let saved = files::read_optional(&self.epoch_path(shard))?;
-        let epoch = match saved {
-            Some(text) => String::from_utf8(text)?.trim().parse()?,
-            None => 0,
+    fn reseeds(&self, shard: u16) -> Queue {
+        let params = ReseedsParams {
+            provider_pk: self.provider_pk,
+            shard,
         };
-        let state = self.empty_inbox(shard, epoch);
-        let params = self.inbox_params(shard).to_bytes();
-        control
-            .put(
-                contracts::INBOX.with_params(params),
-                to_canonical(&state),
-                true,
-            )
-            .await
-    }
-
-    fn empty_inbox(&self, shard: u16, epoch: u64) -> InboxState {
-        let epoch = SignedEpoch::new(&self.operator_key, self.inbox_params(shard), epoch);
-        InboxState::new(self.operator(), epoch, Vec::new())
+        let (key, operator) = (self.operator_key.clone(), self.descriptor.operator.clone());
+        Queue {
+            name: format!("reseeds-{shard}"),
+            code: &contracts::RESEEDS,
+            params: params.to_bytes(),
+            empty: Box::new(move |epoch| {
+                let batch = params.batch(&key, operator.clone(), epoch);
+                to_canonical(&ReseedsState::new(batch, Vec::new()))
+            }),
+        }
     }
 
     /// Each operator key counts its own epochs.
-    fn epoch_path(&self, shard: u16) -> PathBuf {
+    fn epoch_path(&self, queue: &Queue) -> PathBuf {
         self.dir
             .join("epochs")
             .join(self.descriptor.operator.seq.to_string())
-            .join(shard.to_string())
+            .join(&queue.name)
     }
 
-    async fn publish_outbox(
-        &self,
-        account_id: &Bytes32,
-        outbox: &OutboxState,
-        control: &mut Node,
-    ) -> Result<()> {
-        let params = self.outbox_params(account_id);
-        control
-            .put(
-                contracts::OUTBOX.with_params(params.to_bytes()),
-                to_canonical(outbox),
-                true,
-            )
-            .await
-    }
-
-    /// Process one shard's current batch, then advance its epoch.
-    async fn serve_shard(&self, shard: u16, control: &mut Node, data: &mut Node) -> Result<()> {
-        let params = self.inbox_params(shard).to_bytes();
-        let address = Address::new(contracts::INBOX.hash(), &params);
-        let Some(inbox) = get_state::<InboxState>(control, &address, &params).await? else {
-            tracing::warn!("inbox shard {shard} is gone; publishing it again");
-            return self.publish_inbox(shard, control).await;
+    async fn publish_queue(&self, queue: &Queue, control: &mut Node) -> Result<()> {
+        let epoch = match files::read_optional(&self.epoch_path(queue))? {
+            Some(text) => String::from_utf8(text)?.trim().parse()?,
+            None => 0,
         };
-        if inbox.entries.is_empty() {
-            return Ok(());
-        }
+        let contract = queue.code.with_params(queue.params.clone());
+        tolerate(control.put(contract, (queue.empty)(epoch), true).await)
+    }
 
-        let accounts = load_accounts(&self.dir)?;
-        for entry in &inbox.entries {
-            let root = match entry {
-                InboxEntry::Pin(pin) => &pin.root,
-                InboxEntry::Reseed(request) => &request.root,
-            };
-            // A pin's signature does not name the shard, so a copy could be
-            // replayed on another one.
-            if root.shard(self.descriptor.shard_bits) != shard {
-                continue;
-            }
-            match entry {
-                InboxEntry::Pin(pin) => self.serve_pin(pin, &accounts, control, data).await?,
-                InboxEntry::Reseed(request) => self.serve_reseed(request, data).await?,
-            }
+    /// Read a queue, publishing it again if the network lost it.
+    async fn read_queue<S: ControlState>(
+        &self,
+        queue: &Queue,
+        control: &mut Node,
+    ) -> Result<Option<S>> {
+        let state = get_state(control, &queue.address(), &queue.params).await?;
+        if state.is_none() {
+            tracing::warn!("queue {} is gone; publishing it again", queue.name);
+            self.publish_queue(queue, control).await?;
         }
+        Ok(state)
+    }
 
+    /// Start a new batch, which discards the requests in the current one.
+    async fn next_batch(&self, queue: &Queue, current: &Batch, control: &mut Node) -> Result<()> {
         // Saved first: a published epoch must never exceed the saved one, or a
         // restart could republish an epoch that readers have already seen end.
-        let next = inbox.epoch.epoch.checked_add(1).context(
-            "the inbox is at the last possible epoch, so the operator key was misused; \
+        let next = current.epoch.checked_add(1).context(
+            "a queue is at the last possible epoch, so the operator key was misused; \
              run `provider sign --rotate`",
         )?;
-        files::write_atomic(&self.epoch_path(shard), next.to_string().as_bytes())?;
-        let advance = self.empty_inbox(shard, next);
-        control
-            .update(contract_key(&address), to_canonical(&advance))
-            .await
+        files::write_atomic(&self.epoch_path(queue), next.to_string().as_bytes())?;
+        let update = control.update(contract_key(&queue.address()), (queue.empty)(next));
+        tolerate(update.await)
     }
 
-    async fn serve_pin(
+    /// Answer one customer's pins.
+    async fn serve_inbox(
         &self,
-        pin: &Pin,
-        accounts: &Accounts,
+        account_pk: &Bytes32,
+        terms: &Terms,
         control: &mut Node,
         data: &mut Node,
     ) -> Result<()> {
-        let account = bs58::encode(&pin.account_pk[..]).into_string();
-        let Some(terms) = accounts.get(&account) else {
-            tracing::debug!("ignoring a pin from unknown account {account}");
+        let queue = self.inbox(account_pk);
+        let Some(inbox) = self.read_queue::<InboxState>(&queue, control).await? else {
             return Ok(());
         };
-        let id = account_id(&pin.account_pk);
-        let root = pin.root();
-        self.sync_outbox(&id, data).await?;
-        let outbox = self.load_outbox(&id)?;
-        let current = outbox.as_ref().and_then(|o| o.receipt(&root.id));
-
-        let (status, not_after) = match self.accept(pin, terms, outbox.as_ref(), data).await {
-            Ok(()) => {
-                let lease = terms.lease_days.saturating_mul(DAY);
-                let not_after = unix_now().saturating_add(lease);
-                // Shorter terms apply to new promises, not to one already made.
-                let promised = current.filter(|r| r.is_live(unix_now()));
-                (
-                    Status::Held,
-                    promised.map_or(not_after, |r| r.not_after.max(not_after)),
-                )
-            }
-            // Only this pin fails. Others, and readers, still get served.
-            Err(Refusal::Failed(e)) => {
-                tracing::error!("{account}: storing {root}: {e:#}");
-                return Ok(());
-            }
-            // A bad renewal must not take back a promise already made.
-            Err(Refusal::Rejected(reason)) if current.is_some_and(|r| r.is_live(unix_now())) => {
-                tracing::warn!("{account}: {root}: {reason}; keeping the current receipt");
-                return Ok(());
-            }
-            Err(Refusal::Rejected(reason)) => (Status::Rejected { reason }, 0),
-        };
-        tracing::info!("{account}: {root}: {status:?}");
-        if !has_room(outbox.as_ref(), &root.id, &status) {
-            tracing::warn!(
-                "{account}: too many receipts to answer; rotating the operator key drops old ones"
-            );
+        if inbox.pins.is_empty() {
             return Ok(());
         }
-        let receipt = Receipt {
-            version: VERSION,
-            seq: current.map_or(0, |r| r.seq) + 1,
-            provider_pk: self.provider_pk(),
-            account_id: id,
-            root: root.id,
-            shape: root.shape,
-            label: terms.label.clone(),
-            not_after,
-            status,
-            sig: Bytes64::new([0; 64]),
-        }
-        .sign(&self.operator_key);
-
-        let addition = OutboxState::new(self.operator(), vec![receipt]);
-        let known = outbox.is_some();
-        let merged = match outbox {
-            Some(outbox) => outbox.merge(addition.clone()),
-            None => addition.clone(),
-        };
-        files::write_atomic(&self.outbox_path(&id), &to_canonical(&merged))?;
-        let published = if known {
-            // `publish` PUT it when this connection started, or we did below.
-            let params = self.outbox_params(&id).to_bytes();
-            let key = contract_key(&Address::new(contracts::OUTBOX.hash(), &params));
-            control.update(key, to_canonical(&addition)).await
-        } else {
-            self.publish_outbox(&id, &merged, control).await
-        };
-        match published {
-            Err(e) if was_answered(&e) => {
-                tracing::error!("{account}: publishing a receipt: {e:#}");
-                Ok(())
+        let id = account_id(account_pk);
+        self.refresh_pages(id, control).await?;
+        let mut answers = Answers::new(&self.pages.borrow(), id);
+        let started = Instant::now();
+        for pin in &inbox.pins {
+            if started.elapsed() >= TURN {
+                break;
             }
-            // Without an answer, reconnect and publish everything again.
-            result => result,
+            let root = pin.root();
+            let page = root.id.shard(self.descriptor.outbox_bits);
+            if let Some(receipt) = self.answer(pin, terms, &answers, page, data).await {
+                let short = &queue.name[..8];
+                tracing::info!("{short}: {root}: {:?} {}", receipt.status, receipt.note);
+                answers.add(page, receipt);
+            }
+            if answers.waiting() >= ANSWER_WITHIN {
+                self.publish_answers(id, &mut answers, control).await?;
+            }
         }
+        // Before the new batch, so a customer who sees that finds the answers.
+        self.publish_answers(id, &mut answers, control).await?;
+        self.next_batch(&queue, &inbox.batch, control).await
     }
 
-    /// Before answering an account for the first time, merge its published
-    /// outbox into ours. The two differ if this directory was restored from a
-    /// backup, and an answer must outrank what was published since.
-    async fn sync_outbox(&self, account_id: &Bytes32, data: &mut Node) -> Result<()> {
-        if self.memory.borrow().synced.contains(account_id) {
-            return Ok(());
+    async fn publish_answers(
+        &self,
+        account_id: Bytes32,
+        answers: &mut Answers,
+        control: &mut Node,
+    ) -> Result<()> {
+        for (page, seq, receipts) in answers.take_changed() {
+            let key = (account_id, page);
+            let state = self.save_page(&key, seq, receipts)?;
+            let params = self.page_params(&key).to_bytes();
+            let contract = contract_key(&Address::new(contracts::OUTBOX.hash(), &params));
+            tolerate(control.update(contract, to_canonical(&state)).await)?;
         }
-        let params = self.outbox_params(account_id).to_bytes();
-        let address = Address::new(contracts::OUTBOX.hash(), &params);
-        match get_state::<OutboxState>(data, &address, &params).await {
-            Ok(Some(published)) if published.operator == self.descriptor.operator => {
-                let ours = self.load_outbox(account_id)?;
-                let merged = match ours.clone() {
-                    Some(ours) => ours.merge(published),
-                    None => published,
-                };
-                if ours.as_ref() != Some(&merged) {
-                    tracing::warn!("recovered receipts published for an account but missing here");
-                    files::write_atomic(&self.outbox_path(account_id), &to_canonical(&merged))?;
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!("reading a published outbox: {e:#}");
-                return Ok(());
-            }
-        }
-        self.memory.borrow_mut().synced.insert(*account_id);
         Ok(())
     }
 
-    fn outbox_params(&self, account_id: &Bytes32) -> OutboxParams {
-        OutboxParams {
-            provider_pk: self.provider_pk(),
-            account_id: *account_id,
+    /// Decide on a pin, and store what it covers if the answer is yes. `None` if
+    /// there is no answer to give yet.
+    async fn answer(
+        &self,
+        pin: &Pin,
+        terms: &Terms,
+        answers: &Answers,
+        page: u16,
+        data: &mut Node,
+    ) -> Option<Receipt> {
+        let now = unix_now();
+        let current = answers.receipt(page, &pin.root).filter(|r| r.is_live(now));
+        let decision = if current.is_none() && answers.held(page, now) >= MAX_HELD {
+            reject("the account holds too many roots")
+        } else {
+            self.accept(pin, terms, answers, data).await
+        };
+        let mut receipt = Receipt {
+            root: pin.root.clone(),
+            shape: pin.shape,
+            status: Status::Held,
+            not_after: unix_now().saturating_add(terms.lease_days.saturating_mul(DAY)),
+            seq: 0,
+            label: terms.label.clone(),
+            note: String::new(),
+        };
+        match (decision, current) {
+            (Ok(()), None) => {}
+            // Shorter terms apply to new promises, not to one already made.
+            (Ok(()), Some(current)) => {
+                receipt.not_after = receipt.not_after.max(current.not_after);
+                receipt.shape = widest([current.shape, pin.shape].into_iter())?;
+            }
+            // Nor does a bad renewal take one back.
+            (Err(Refusal::Rejected(reason)), Some(current)) => {
+                receipt = Receipt {
+                    note: format!("not renewed: {reason}"),
+                    ..current.clone()
+                };
+            }
+            (Err(Refusal::Rejected(reason)), None) => {
+                receipt.status = Status::Rejected;
+                receipt.not_after = now;
+                receipt.note = reason;
+            }
+            (Err(Refusal::Failed(e)), _) => {
+                tracing::error!("storing {}: {e:#}", pin.root());
+                return None;
+            }
         }
-    }
-
-    fn outbox_path(&self, account_id: &Bytes32) -> PathBuf {
-        let name = format!("{}.cbor", hex::encode(&account_id[..]));
-        self.dir.join("outboxes").join(name)
-    }
-
-    fn load_outbox(&self, account_id: &Bytes32) -> Result<Option<OutboxState>> {
-        files::read_optional(&self.outbox_path(account_id))?
-            .map(|bytes| Ok(from_canonical(&bytes)?))
-            .transpose()
+        Some(receipt)
     }
 
     /// Check a pin against the account's terms and store everything it covers.
@@ -593,7 +659,7 @@ impl Provider {
         &self,
         pin: &Pin,
         terms: &Terms,
-        outbox: Option<&OutboxState>,
+        answers: &Answers,
         data: &mut Node,
     ) -> Result<(), Refusal> {
         if !self.descriptor.blob_codes.contains(&pin.blob_code) {
@@ -604,7 +670,7 @@ impl Provider {
         };
         let mut available = terms.max_bytes;
         let now = unix_now();
-        for r in outbox.iter().flat_map(|o| &o.receipts) {
+        for r in answers.receipts() {
             if r.is_live(now) && r.root != pin.root {
                 available = available.saturating_sub(self.held_size(&r.root, r.shape)?);
             }
@@ -688,14 +754,36 @@ impl Provider {
         Ok(size)
     }
 
-    /// PUT a root held under a live receipt back into the network.
-    async fn serve_reseed(&self, request: &Reseed, data: &mut Node) -> Result<()> {
-        if !self.descriptor.blob_codes.contains(&request.blob_code) {
-            return Ok(());
+    /// Put requested roots back into the network, those with the most work first.
+    async fn serve_reseeds(&self, control: &mut Node, data: &mut Node) -> Result<()> {
+        for shard in self.shards() {
+            let queue = self.reseeds(shard);
+            let Some(state) = self.read_queue::<ReseedsState>(&queue, control).await? else {
+                continue;
+            };
+            if state.requests.is_empty() {
+                continue;
+            }
+            let started = Instant::now();
+            for request in &state.requests {
+                if started.elapsed() >= TURN {
+                    break;
+                }
+                self.serve_reseed(request, data).await;
+            }
+            self.next_batch(&queue, &state.batch, control).await?;
         }
-        let Some(shape) = self.live_shape(&request.root)? else {
+        Ok(())
+    }
+
+    /// PUT a root held under a live receipt back into the network.
+    async fn serve_reseed(&self, request: &Reseed, data: &mut Node) {
+        if !self.descriptor.blob_codes.contains(&request.blob_code) {
+            return;
+        }
+        let Some(shape) = self.live_shape(&request.root) else {
             tracing::debug!("ignoring a re-seed request for a root not held");
-            return Ok(());
+            return;
         };
         let root = Root {
             id: request.root.clone(),
@@ -705,7 +793,7 @@ impl Provider {
         self.memory.borrow_mut().reseeded.retain(|_, at| recent(at));
         if self.memory.borrow().reseeded.contains_key(&root.id) {
             tracing::debug!("ignoring a repeated request for {root}");
-            return Ok(());
+            return;
         }
         tracing::info!("re-seeding {root}");
         match self.reseed(&root, data).await {
@@ -716,7 +804,6 @@ impl Provider {
             // Reported, not fatal: other requests in the batch still count.
             Err(e) => tracing::error!("re-seeding {root}: {e:#}"),
         }
-        Ok(())
     }
 
     async fn reseed(&self, root: &Root, data: &mut Node) -> Result<()> {
@@ -740,11 +827,111 @@ impl Provider {
     }
 
     /// The shape under which any account holds this root now.
-    fn live_shape(&self, root: &ContentId) -> Result<Option<Shape>> {
+    fn live_shape(&self, root: &ContentId) -> Option<Shape> {
         let now = unix_now();
-        let outboxes = self.outboxes()?;
-        let receipts = outboxes.iter().filter_map(|(_, o)| o.receipt(root));
-        Ok(widest(receipts.filter(|r| r.is_live(now)).map(|r| r.shape)))
+        let page = root.shard(self.descriptor.outbox_bits);
+        let pages = self.pages.borrow();
+        let receipts = pages
+            .iter()
+            .filter(|((_, p), _)| *p == page)
+            .filter_map(|(_, state)| state.receipt(root));
+        widest(receipts.filter(|r| r.is_live(now)).map(|r| r.shape))
+    }
+}
+
+/// Report an error the node answered with, and carry on: it concerns one
+/// contract. Without an answer, the caller must reconnect.
+fn tolerate(result: Result<()>) -> Result<()> {
+    match result {
+        Err(e) if was_answered(&e) => {
+            tracing::error!("{e:#}");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn parse_page_name(path: &Path) -> Option<PageKey> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".cbor")?;
+    let (account, page) = name.split_once('.')?;
+    let mut id = [0; 32];
+    hex::decode_to_slice(account, &mut id).ok()?;
+    Some((Bytes32::new(id), page.parse().ok()?))
+}
+
+/// A contract through which requests arrive in batches.
+struct Queue {
+    /// File name for its epoch.
+    name: String,
+    code: &'static Code,
+    params: Vec<u8>,
+    /// The state that starts a batch.
+    empty: Box<dyn Fn(u64) -> Vec<u8>>,
+}
+
+impl Queue {
+    fn address(&self) -> Address {
+        Address::new(self.code.hash(), &self.params)
+    }
+}
+
+/// One account's receipts while its pins are being answered.
+struct Answers {
+    /// `seq` and receipts of each page as last saved, plus new answers.
+    pages: BTreeMap<u16, (u64, Vec<Receipt>)>,
+    changed: BTreeSet<u16>,
+    /// When the oldest unpublished answer was added.
+    since: Option<Instant>,
+}
+
+impl Answers {
+    fn new(pages: &BTreeMap<PageKey, OutboxState>, account_id: Bytes32) -> Self {
+        let pages = pages
+            .range((account_id, 0)..=(account_id, u16::MAX))
+            .map(|((_, page), state)| (*page, (state.seq, state.receipts.clone())));
+        Self {
+            pages: pages.collect(),
+            changed: BTreeSet::new(),
+            since: None,
+        }
+    }
+
+    fn receipts(&self) -> impl Iterator<Item = &Receipt> {
+        self.pages.values().flat_map(|(_, receipts)| receipts)
+    }
+
+    fn receipt(&self, page: u16, root: &ContentId) -> Option<&Receipt> {
+        self.pages.get(&page)?.1.iter().find(|r| r.root == *root)
+    }
+
+    fn held(&self, page: u16, now: u64) -> usize {
+        let receipts = self.pages.get(&page).map_or(&[][..], |(_, r)| r);
+        receipts.iter().filter(|r| r.is_live(now)).count()
+    }
+
+    fn add(&mut self, page: u16, mut receipt: Receipt) {
+        let (seq, receipts) = self.pages.entry(page).or_default();
+        receipt.seq = *seq + 1;
+        record(receipts, receipt, unix_now());
+        self.changed.insert(page);
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    fn waiting(&self) -> Duration {
+        self.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// The pages to publish now: number, new `seq` and receipts.
+    fn take_changed(&mut self) -> Vec<(u16, u64, Vec<Receipt>)> {
+        self.since = None;
+        let mut taken = Vec::new();
+        for page in std::mem::take(&mut self.changed) {
+            if let Some((seq, receipts)) = self.pages.get_mut(&page) {
+                *seq += 1;
+                taken.push((page, *seq, receipts.clone()));
+            }
+        }
+        taken
     }
 }
 
@@ -762,39 +949,73 @@ mod tests {
         assert_eq!(widest([].into_iter()), None);
     }
 
+    fn receipt(i: usize, status: Status, not_after: u64) -> Receipt {
+        Receipt {
+            root: ContentId::blake3_of(&i.to_be_bytes()),
+            shape: Shape::Blob,
+            status,
+            not_after,
+            seq: 1,
+            label: String::new(),
+            note: String::new(),
+        }
+    }
+
     #[test]
-    fn rejections_leave_room_for_promises() {
-        let key = SigningKey::from_bytes(&[1; 32]);
-        let pk = public_key(&key);
-        let root = |i: usize| ContentId::blake3_of(&i.to_be_bytes());
-        let outbox = |n: usize| {
-            let receipt = |i| Receipt {
-                version: VERSION,
-                seq: 1,
-                provider_pk: pk,
-                account_id: account_id(&pk),
-                root: root(i),
-                shape: Shape::Blob,
-                label: String::new(),
-                not_after: 0,
-                status: Status::Held,
-                sig: Bytes64::new([0; 64]),
+    fn answers_make_room_without_dropping_promises() {
+        let now = 100 * DAY;
+        let held = |i| receipt(i, Status::Held, now + DAY);
+        let rejected = |i| receipt(i, Status::Rejected, now - i as u64);
+        let mut page: Vec<_> = (0..MAX_HELD).map(held).collect();
+        page.extend((MAX_HELD..MAX_RECEIPTS).map(rejected));
+
+        for i in 0..MAX_RECEIPTS {
+            record(&mut page, rejected(MAX_RECEIPTS + i), now);
+        }
+        assert_eq!(page.len(), MAX_RECEIPTS);
+        assert_eq!(page.iter().filter(|r| r.is_live(now)).count(), MAX_HELD);
+
+        // A renewal replaces the old receipt; stale answers go.
+        record(&mut page, held(0), now);
+        assert_eq!(page.len(), MAX_RECEIPTS);
+        record(&mut page, held(0), now + KEEP_ANSWERS + 2 * DAY);
+        assert_eq!(page.len(), 1);
+    }
+
+    #[test]
+    fn answers_are_numbered_by_the_page_that_carries_them() {
+        let mut answers = Answers::new(&BTreeMap::new(), Bytes32::new([0; 32]));
+        answers.add(3, receipt(1, Status::Held, u64::MAX));
+        answers.add(3, receipt(2, Status::Held, u64::MAX));
+        for seq in [1, 2] {
+            let [(page, page_seq, receipts)] = &answers.take_changed()[..] else {
+                panic!("expected one page");
             };
-            OutboxState::new(Operator::new(&key, 1, pk), (0..n).map(receipt).collect())
-        };
-        let rejected = Status::Rejected {
-            reason: String::new(),
-        };
-        let new = root(usize::MAX);
-        assert!(has_room(None, &new, &rejected));
+            assert_eq!((*page, *page_seq), (3, seq));
+            assert!(receipts.iter().any(|r| r.seq == seq));
+            assert!(answers.take_changed().is_empty());
+            answers.add(3, receipt(1, Status::Held, u64::MAX));
+        }
+    }
 
-        let half = outbox(MAX_RECEIPTS_TO_REJECT);
-        assert!(!has_room(Some(&half), &new, &rejected));
-        assert!(has_room(Some(&half), &root(0), &rejected));
-        assert!(has_room(Some(&half), &new, &Status::Held));
+    #[test]
+    fn a_new_operator_takes_over_the_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("provider");
+        init(&dir, 0, 1).unwrap();
+        let key = (Bytes32::new([5; 32]), 1);
+        let provider = Provider::open(&dir).unwrap();
+        let receipts = vec![receipt(1, Status::Held, u64::MAX)];
+        let before = provider.save_page(&key, 7, receipts).unwrap();
+        drop(provider);
 
-        let full = outbox(MAX_RECEIPTS);
-        assert!(!has_room(Some(&full), &new, &Status::Held));
-        assert!(has_room(Some(&full), &root(0), &Status::Held));
+        let reference_before = reference(&dir).unwrap();
+        sign(&dir, &dir.join("provider.key"), true).unwrap();
+        assert_eq!(reference(&dir).unwrap(), reference_before);
+        let provider = Provider::open(&dir).unwrap();
+        let after = provider.pages.borrow()[&key].clone();
+        after.verify(&provider.page_params(&key)).unwrap();
+        assert!(before.operator.is_retired_by(&after.operator));
+        assert_eq!((after.seq, after.receipts), (8, before.receipts));
     }
 }

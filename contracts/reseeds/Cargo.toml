@@ -1,0 +1,20 @@
+[package]
+name = "freenet-cas-reseeds-contract"
+description = "Freenet CAS re-seed queue contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# The `contract` macro exports the WASM entry points only with this feature.
+default = ["freenet-main-contract"]
+freenet-main-contract = []
+
+[dependencies]
+freenet-cas-types = { workspace = true, features = ["contract"] }
+freenet-stdlib = { workspace = true, features = ["contract"] }

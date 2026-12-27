@@ -1,6 +1,6 @@
 [package]
-name = "freenet-cas-descriptor-contract"
-description = "Freenet CAS descriptor contract"
+name = "freenet-cas-signed-record-contract"
+description = "Frozen contract holding one signed record"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,5 +16,5 @@ default = ["freenet-main-contract"]
 freenet-main-contract = []
 
 [dependencies]
-freenet-cas-types = { workspace = true, features = ["contract"] }
+freenet-cas-signed-record.workspace = true
 freenet-stdlib = { workspace = true, features = ["contract"] }

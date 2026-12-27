@@ -69,7 +69,8 @@ impl ContentId {
         }
     }
 
-    /// The inbox shard for this ID: the first `shard_bits` bits of the digest.
+    /// Which of `2^shard_bits` shards or pages this ID belongs to: the first
+    /// `shard_bits` bits of the digest.
     pub fn shard(&self, shard_bits: u8) -> u16 {
         debug_assert!(shard_bits <= 16);
         let byte = |i: usize| self.digest.get(i).copied().unwrap_or(0);

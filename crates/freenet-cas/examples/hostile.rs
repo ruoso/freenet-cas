@@ -4,8 +4,7 @@
 //!   a junk request for the same root that the provider reads first.
 //! - `hostile missing-chunk <provider> <account key file>` pins a manifest whose
 //!   last chunk does not exist, and expects a rejection.
-//!
-//! `cancel-reseed` expects a provider with one inbox shard or two.
+//! - `hostile flood <provider> <root>` keeps the re-seed queue for a root full.
 
 use std::{path::Path, time::Duration};
 
@@ -17,8 +16,8 @@ use freenet_cas::{
 };
 use freenet_cas_client::{get_state, Address, Provider};
 use freenet_cas_types::{
-    to_canonical, Bytes32, ContentId, DescriptorV1, InboxEntry, InboxParams, InboxState,
-    ManifestV1, ProviderRef, Reseed, Root, Shape, Status,
+    to_canonical, Bytes32, ContentId, DescriptorV1, ManifestV1, ProviderRef, Reseed, ReseedsParams,
+    ReseedsState, Root, Shape, Status, Worker, MAX_RESEEDS,
 };
 
 #[tokio::main]
@@ -31,43 +30,80 @@ async fn main() -> Result<()> {
     let provider: ProviderRef = provider.parse()?;
     match attack.as_str() {
         "cancel-reseed" => cancel_reseed(&mut node, &provider, &target.parse()?).await,
+        "flood" => flood(&mut node, &provider, &target.parse()?).await,
         "missing-chunk" => missing_chunk(&mut node, &provider, Path::new(target)).await,
         _ => bail!("unknown attack {attack}"),
     }
 }
 
-async fn cancel_reseed(node: &mut Node, provider: &ProviderRef, root: &Root) -> Result<()> {
-    let params = &provider.provider_pk[..];
-    let address = Address::new(provider.descriptor_code, params);
-    let descriptor: DescriptorV1 = get_state(node, &address, params)
+/// The re-seed queue for `root`, and where it lives.
+async fn queue(
+    node: &mut Node,
+    provider: &ProviderRef,
+    root: &ContentId,
+) -> Result<(Address, ReseedsState)> {
+    let pk = provider.provider_pk;
+    let address = Address::new(provider.descriptor_code, &pk[..]);
+    let state = freenet_cas_client::Node::get(node, &address)
         .await?
         .context("no descriptor")?;
-    let params = InboxParams {
-        provider_pk: provider.provider_pk,
-        shard: root.id.shard(descriptor.shard_bits),
+    let (_, descriptor) = DescriptorV1::open(&pk, &state)?;
+    let params = ReseedsParams {
+        provider_pk: pk,
+        shard: root.shard(descriptor.reseeds_bits),
     }
     .to_bytes();
-    let address = Address::new(descriptor.inbox_code, &params);
-    let inbox: InboxState = get_state(node, &address, &params)
+    let address = Address::new(descriptor.reseeds_code, &params);
+    let state = get_state(node, &address, &params)
         .await?
-        .context("no inbox")?;
+        .context("no re-seed queue")?;
+    Ok((address, state))
+}
 
-    let request = |blob_code| {
-        InboxEntry::Reseed(Reseed {
-            epoch: inbox.epoch.epoch,
-            root: root.id.clone(),
-            blob_code,
-        })
+async fn cancel_reseed(node: &mut Node, provider: &ProviderRef, root: &Root) -> Result<()> {
+    let (address, queue) = queue(node, provider, &root.id).await?;
+    let request = |blob_code, nonce| Reseed {
+        root: root.id.clone(),
+        blob_code,
+        nonce,
     };
-    let position = |entry: &InboxEntry| *blake3::hash(&to_canonical(entry)).as_bytes();
-    let honest = request(contracts::BLOB_BLAKE3.hash());
-    let junk = (0..=u8::MAX)
-        .map(|i| request(Bytes32::new([i; 32])))
-        .find(|junk| position(junk) < position(&honest))
-        .context("no junk request sorts first; try again")?;
-    let delta = InboxState::new(inbox.operator, inbox.epoch, vec![junk, honest]);
+    let honest = request(contracts::BLOB_BLAKE3.hash(), 0);
+    let junk = (0..)
+        .map(|nonce| request(Bytes32::new([9; 32]), nonce))
+        .find(|junk| junk.work(&queue.batch) < honest.work(&queue.batch))
+        .context("no junk request sorts first")?;
+    let delta = ReseedsState::new(queue.batch, vec![junk, honest]);
     node.update(contract_key(&address), to_canonical(&delta))
         .await
+}
+
+/// Keep the queue for `root` full of junk, each request with ten times the work
+/// a reader first puts in, until stopped.
+async fn flood(node: &mut Node, provider: &ProviderRef, root: &Root) -> Result<()> {
+    let mut flooded = None;
+    loop {
+        let (address, queue) = queue(node, provider, &root.id).await?;
+        if flooded.as_ref() != Some(&queue.batch) {
+            let junk = |i: usize| {
+                let id = ContentId::blake3_of(&i.to_be_bytes());
+                let blob_code = Bytes32::new([9; 32]);
+                let worker = Worker::new(&queue.batch, &id, &blob_code);
+                let nonce = (0..40_000).min_by_key(|nonce| worker.work(*nonce));
+                Reseed {
+                    root: id,
+                    blob_code,
+                    nonce: nonce.unwrap_or(0),
+                }
+            };
+            let requests = (0..MAX_RESEEDS).map(junk).collect();
+            let delta = ReseedsState::new(queue.batch.clone(), requests);
+            node.update(contract_key(&address), to_canonical(&delta))
+                .await?;
+            println!("flooded");
+            flooded = Some(queue.batch);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 async fn missing_chunk(node: &mut Node, provider: &ProviderRef, account: &Path) -> Result<()> {
@@ -90,7 +126,7 @@ async fn missing_chunk(node: &mut Node, provider: &ProviderRef, account: &Path) 
         .pin(node, &account, &root, Duration::from_secs(30))
         .await?;
     ensure!(
-        matches!(receipt.status, Status::Rejected { .. }),
+        receipt.status == Status::Rejected,
         "expected a rejection, got {receipt:?}"
     );
     Ok(())

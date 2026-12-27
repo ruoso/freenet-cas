@@ -1,4 +1,4 @@
-//! Inbox shard: pin and re-seed requests for a provider.
+//! Inbox: one customer's signed requests to a provider.
 //!
 //! The rules live in `freenet_cas_types::InboxState`.
 

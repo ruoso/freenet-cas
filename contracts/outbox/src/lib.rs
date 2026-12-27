@@ -1,4 +1,4 @@
-//! Outbox: a provider's signed receipts for one account.
+//! Outbox page: a provider's signed receipts for one account.
 //!
 //! The rules live in `freenet_cas_types::OutboxState`.
 

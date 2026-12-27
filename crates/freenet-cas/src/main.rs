@@ -101,9 +101,12 @@ enum ProviderCommand {
     /// Create a provider directory with new keys, and print its reference.
     Init {
         dir: PathBuf,
-        /// Split the inbox into 2^N shards.
+        /// Split the public re-seed queue into 2^N shards.
         #[arg(long, default_value_t = 0)]
         shard_bits: u8,
+        /// Give each account 2^N outbox pages, of 768 held roots each.
+        #[arg(long, default_value_t = 2)]
+        page_bits: u8,
     },
     /// Print the reference to give to customers.
     Ref { dir: PathBuf },
@@ -134,7 +137,7 @@ enum ProviderCommand {
     /// Serve pins and re-seed requests until stopped.
     Run {
         dir: PathBuf,
-        /// Seconds between inbox checks. Notifications usually come sooner.
+        /// Seconds between checks for requests. Notifications usually come sooner.
         #[arg(long, default_value_t = 10)]
         interval: u64,
     },
@@ -153,8 +156,12 @@ async fn main() -> Result<()> {
     let timeout = Duration::from_secs(cli.timeout);
     let mut node = Node::new(&cli.node, timeout);
     match cli.command {
-        Command::Provider(ProviderCommand::Init { dir, shard_bits }) => {
-            provider::init(&dir, shard_bits)?;
+        Command::Provider(ProviderCommand::Init {
+            dir,
+            shard_bits,
+            page_bits,
+        }) => {
+            provider::init(&dir, shard_bits, page_bits)?;
             println!("{}", provider::reference(&dir)?);
         }
         Command::Provider(ProviderCommand::Ref { dir }) => {

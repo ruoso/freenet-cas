@@ -1,17 +1,18 @@
 # freenet-cas
 
-Content-addressed storage providers for Freenet: the contracts, and a client that acts as a provider keeping blobs on disk, or as a customer of one. It implements a first pass of revision 2 of the CAS storage RFC, [freenet-core#6957](https://github.com/freenet/freenet-core/issues/6957).
+Content-addressed storage providers for Freenet: the contracts, and a client that acts as a provider keeping blobs on disk, or as a customer of one. It implements a first pass of revision 3 of the CAS storage RFC. That revision is not posted yet; [freenet-core#6957](https://github.com/freenet/freenet-core/issues/6957) has revision 2.
 
 Freenet drops data nobody is asking for. A provider keeps its own copy of the blobs its customers pin, and puts them back into the network when a reader asks.
 
-**Status:** experimental. The control contracts will change, and each change gives them new addresses.
+**Status:** experimental. The control contracts will change, and each change gives them new addresses. References to a provider stay valid, but provider directories from before revision 3 cannot be upgraded.
 
 ## Layout
 
 | Path | What |
 | --- | --- |
 | `crates/types` | Records, canonical encodings, signatures and merge rules, shared by contracts and client |
-| `contracts/{descriptor,inbox,outbox}` | The three control contracts, thin wrappers over `crates/types` |
+| `contracts/{inbox,outbox,reseeds}` | Control contracts: thin wrappers over `crates/types` |
+| `crates/signed-record`, `contracts/signed-record` | The generic contract that holds a provider's descriptor; its WASM is frozen |
 | `crates/client` | Customer side of the protocol, usable by other applications whatever freenet-stdlib version they are on |
 | `crates/freenet-cas` | The command-line tool: provider and customer |
 | `crates/freenet-cas/contracts` | The contract WASM the client embeds |
@@ -64,9 +65,10 @@ freenet-cas provider sign ./provider --key provider.key --rotate   # to replace 
 
 A contract's address is derived from the hash of its WASM, so the WASM is checked in and the client embeds exactly those bytes.
 
-- `scripts/build-contracts.sh` builds the control contracts reproducibly into `target/contracts/`. With `--update` it also replaces the checked-in artifacts.
+- `scripts/build-contracts.sh` builds the other control contracts reproducibly into `target/contracts/`. With `--update` it also replaces the checked-in artifacts.
 - `scripts/check-contracts.sh` fails if the artifacts are not what the sources build to. Contract code, `crates/types`, `Cargo.lock` and `rust-toolchain.toml` are all inputs. Even reformatting can trip it, because panic messages embed line numbers.
 - `blob-blake3-v1.wasm` is **frozen** and never rebuilt. It is freenet-git's `pack-contract.wasm`, whose hash the RFC names, so existing freenet-git packs are already valid blobs here. A unit test guards its hash.
+- `signed-record-v1.wasm` is **frozen** too, because its hash is part of every provider reference. The build script builds its source for comparison but never installs it.
 
 ## Tests
 
@@ -74,7 +76,7 @@ A contract's address is derived from the hash of its WASM, so the WASM is checke
 cargo test --workspace
 scripts/check-contracts.sh
 FDEV=path/to/fdev scripts/verify-merge.sh    # Freenet's merge-law verifier, on the real WASM
-FREENET=path/to/freenet scripts/e2e.sh       # store, renew, rotate keys and recover on throwaway local nodes
+FREENET=path/to/freenet scripts/e2e.sh       # store, renew, rotate keys and recover under attack, on throwaway local nodes
 ```
 
 CI runs the first two. The end-to-end test uses nodes in local mode, so it does not cover routing or propagation between peers.
@@ -83,11 +85,10 @@ CI runs the first two. The end-to-end test uses nodes in local mode, so it does 
 
 - Releasing a pin: the RFC does not define the request yet.
 - Deleting blobs whose receipts have expired. Disk use only grows. The provider stops accepting blobs when less than 256 MiB would be left.
-- More than 1000 receipts per account. Expired and rejected ones count until the operator key is rotated, and new roots are no longer answered at the limit. The outbox contract needs to change to lift this.
-- Protection from strangers who fill an inbox shard with junk to crowd out other requests.
-- Telling a customer why a renewal was declined while the old receipt is still live. The client just times out.
+- Changing the number of re-seed queue shards or outbox pages of an existing provider. An account can hold 768 roots per page, with 4 pages unless `init --page-bits` says otherwise.
+- A limit on the total rate of re-seeding.
 - Direct HTTPS fetch, blob kinds other than `blob/blake3`, and provider claims and terms in the descriptor.
-- Working on requests in parallel. One slow blob delays the rest of the inbox by up to `--timeout`.
+- Working on requests in parallel. One slow blob delays the other requests by up to `--timeout`.
 
 ## License
 

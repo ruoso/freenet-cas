@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 
+const VERSION: u8 = 1;
+
 use crate::{
     error::{ensure, Error},
-    Bytes32, Result, VERSION,
+    Bytes32, Result,
 };
 
 /// 1 MiB, the same as freenet-git, so equal inputs give equal chunks.
