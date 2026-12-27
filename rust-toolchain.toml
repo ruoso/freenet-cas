@@ -1,0 +1,7 @@
+[toolchain]
+# Pinned because the compiler is a build input of the contract WASM, and the
+# WASM bytes are part of every contract's address. Bumping it re-keys the
+# control contracts; see README.md, "Contract builds".
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
