@@ -1,6 +1,6 @@
 # freenet-cas
 
-Content-addressed storage providers for Freenet: the contracts, and a client that acts as a provider keeping blobs on disk, or as a customer of one. It implements a first pass of revision 2 of the CAS storage RFC, which has not been posted yet. Revision 1 is [freenet-core#6957](https://github.com/freenet/freenet-core/issues/6957).
+Content-addressed storage providers for Freenet: the contracts, and a client that acts as a provider keeping blobs on disk, or as a customer of one. It implements a first pass of revision 2 of the CAS storage RFC, [freenet-core#6957](https://github.com/freenet/freenet-core/issues/6957).
 
 Freenet drops data nobody is asking for. A provider keeps its own copy of the blobs its customers pin, and puts them back into the network when a reader asks.
 
