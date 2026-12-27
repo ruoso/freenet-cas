@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use freenet_cas_client::Address;
 use freenet_cas_types::Bytes32;
 use freenet_stdlib::prelude::*;
 
@@ -42,21 +43,17 @@ embed!(INBOX, "inbox.wasm");
 embed!(OUTBOX, "outbox.wasm");
 embed!(BLOB_BLAKE3, "blob-blake3-v1.wasm");
 
-/// `BLAKE3(code hash ‖ params)`. Needs only the code hash, so a client can
-/// address another version's contracts without having their WASM.
-pub fn key(code_hash: &Bytes32, params: &[u8]) -> ContractKey {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&code_hash[..]);
-    hasher.update(params);
+/// The stdlib form of a contract address.
+pub fn contract_key(address: &Address) -> ContractKey {
     ContractKey::from_id_and_code(
-        ContractInstanceId::new(*hasher.finalize().as_bytes()),
-        CodeHash::new(**code_hash),
+        ContractInstanceId::new(address.id),
+        CodeHash::new(*address.code_hash),
     )
 }
 
 /// The key of a `blob/blake3` blob.
 pub fn blob_key(digest: &[u8; 32]) -> ContractKey {
-    key(&BLOB_BLAKE3.hash(), digest)
+    contract_key(&Address::new(BLOB_BLAKE3.hash(), digest))
 }
 
 #[cfg(test)]
@@ -66,15 +63,15 @@ mod tests {
     /// The binary is frozen: other bytes would give every blob a new address.
     #[test]
     fn blob_contract_is_the_frozen_binary() {
-        assert_eq!(
-            hex::encode(*BLOB_BLAKE3.hash()),
-            "4140e677d7715f74805d958a47c52ec13b174dcda77ccfb6fa30204f257a0a87"
-        );
+        assert_eq!(*BLOB_BLAKE3.hash(), freenet_cas_client::BLOB_BLAKE3_CODE);
     }
 
     #[test]
     fn key_derivation_matches_stdlib() {
         let params = vec![7; 32];
-        assert_eq!(key(&INBOX.hash(), &params), INBOX.with_params(params).key());
+        assert_eq!(
+            contract_key(&Address::new(INBOX.hash(), &params)),
+            INBOX.with_params(params).key()
+        );
     }
 }

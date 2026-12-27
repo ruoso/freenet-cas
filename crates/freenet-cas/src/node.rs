@@ -3,12 +3,14 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use freenet_cas_types::{from_canonical, to_canonical, ControlState};
+use freenet_cas_client::Address;
 use freenet_stdlib::{
     client_api::{ClientError, ContractRequest, ContractResponse, ErrorKind, HostResponse, WebApi},
     prelude::*,
 };
 use tokio::time::{timeout, timeout_at, Instant};
+
+use crate::contracts::contract_key;
 
 pub const DEFAULT_URL: &str = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native";
 
@@ -145,30 +147,6 @@ impl Node {
         .with_context(|| format!("UPDATE {}", key.id()))
     }
 
-    /// GET a control contract's state and check it.
-    pub async fn get_control<S: ControlState>(
-        &mut self,
-        key: &ContractKey,
-        params: &[u8],
-        subscribe: bool,
-    ) -> Result<Option<S>> {
-        let Some(bytes) = self.get(key, subscribe).await? else {
-            return Ok(None);
-        };
-        let state: S = from_canonical(&bytes)?;
-        state.verify(&S::parse_params(params)?)?;
-        Ok(Some(state))
-    }
-
-    /// Send a partial state to a control contract.
-    pub async fn update_control<S: ControlState>(
-        &mut self,
-        key: ContractKey,
-        delta: &S,
-    ) -> Result<()> {
-        self.update(key, to_canonical(delta)).await
-    }
-
     /// Wait up to `limit`, or until a subscribed contract changes.
     pub async fn wait_for_change(&mut self, limit: Duration) -> Result<()> {
         let Some(api) = &mut self.api else {
@@ -184,6 +162,16 @@ impl Node {
             // reads the state again either way.
             _ => Ok(()),
         }
+    }
+}
+
+impl freenet_cas_client::Node for Node {
+    async fn get(&mut self, contract: &Address) -> Result<Option<Vec<u8>>> {
+        Node::get(self, &contract_key(contract), true).await
+    }
+
+    async fn update(&mut self, contract: &Address, delta: Vec<u8>) -> Result<()> {
+        Node::update(self, contract_key(contract), delta).await
     }
 }
 

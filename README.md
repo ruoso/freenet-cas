@@ -12,7 +12,8 @@ Freenet drops data nobody is asking for. A provider keeps its own copy of the bl
 | --- | --- |
 | `crates/types` | Records, canonical encodings, signatures and merge rules, shared by contracts and client |
 | `contracts/{descriptor,inbox,outbox}` | The three control contracts, thin wrappers over `crates/types` |
-| `crates/freenet-cas` | The client |
+| `crates/client` | Customer side of the protocol, usable by other applications whatever freenet-stdlib version they are on |
+| `crates/freenet-cas` | The command-line tool: provider and customer |
 | `crates/freenet-cas/contracts` | The contract WASM the client embeds |
 | `scripts` | Contract builds and checks |
 

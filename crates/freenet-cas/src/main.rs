@@ -8,12 +8,11 @@ use std::{
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use freenet_cas::{
-    customer::{self, ProviderHandle},
-    files,
+    customer, files,
     node::{Node, DEFAULT_URL},
     provider::{self, Provider, Terms},
-    unix_now,
 };
+use freenet_cas_client::{describe, unix_now};
 use freenet_cas_types::{account_id, public_key, ProviderRef, Receipt, Root};
 use tracing_subscriber::EnvFilter;
 
@@ -205,7 +204,7 @@ async fn main() -> Result<()> {
             let root = customer::upload(&mut node, content).await?;
             println!("{root}");
             if let (Some(provider), Some(account)) = (provider, account) {
-                let provider = ProviderHandle::resolve(&mut node, &provider).await?;
+                let provider = freenet_cas_client::Provider::resolve(&mut node, &provider).await?;
                 let receipt = provider
                     .pin(&mut node, &account, &root, wait.duration())
                     .await?;
@@ -219,7 +218,7 @@ async fn main() -> Result<()> {
             wait,
         } => {
             let account = files::read_key(&account)?;
-            let provider = ProviderHandle::resolve(&mut node, &provider).await?;
+            let provider = freenet_cas_client::Provider::resolve(&mut node, &provider).await?;
             let receipt = provider
                 .pin(&mut node, &account, &root, wait.duration())
                 .await?;
@@ -231,7 +230,7 @@ async fn main() -> Result<()> {
             account,
         } => {
             let id = account_id(&public_key(&files::read_key(&account)?));
-            let provider = ProviderHandle::resolve(&mut node, &provider).await?;
+            let provider = freenet_cas_client::Provider::resolve(&mut node, &provider).await?;
             match provider.receipt(&mut node, &id, &root.id).await? {
                 Some(receipt) => report(&receipt)?,
                 None => bail!("no receipt for {root}"),
@@ -244,7 +243,7 @@ async fn main() -> Result<()> {
             wait,
         } => {
             let provider = match provider {
-                Some(p) => Some(ProviderHandle::resolve(&mut node, &p).await?),
+                Some(p) => Some(freenet_cas_client::Provider::resolve(&mut node, &p).await?),
                 None => None,
             };
             let provider = provider.as_ref();
@@ -282,7 +281,7 @@ fn new_output(dir: &Path) -> Result<tempfile::NamedTempFile> {
 
 /// Print a receipt, and fail unless it is a promise in force.
 fn report(receipt: &Receipt) -> Result<()> {
-    let text = customer::describe(receipt);
+    let text = describe(receipt);
     if !receipt.is_live(unix_now()) {
         bail!("{text}");
     }

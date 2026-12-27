@@ -20,6 +20,7 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use freenet_cas_client::{get_state, unix_now, Address};
 use freenet_cas_types::{
     account_id, algo, from_canonical, public_key, to_canonical, Bytes32, Bytes64, ContentId,
     ControlState, DescriptorV1, InboxEntry, InboxParams, InboxState, ManifestV1, Operator,
@@ -28,7 +29,12 @@ use freenet_cas_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{contracts, files, node::Node, store::Store, unix_now};
+use crate::{
+    contracts::{self, contract_key},
+    files,
+    node::Node,
+    store::Store,
+};
 
 const DAY: u64 = 24 * 60 * 60;
 /// Each shard is a contract the provider's node must host.
@@ -361,11 +367,8 @@ impl Provider {
     /// Process one shard's current batch, then advance its epoch.
     async fn serve_shard(&self, shard: u16, control: &mut Node, data: &mut Node) -> Result<()> {
         let params = self.inbox_params(shard).to_bytes();
-        let key = contracts::key(&contracts::INBOX.hash(), &params);
-        let Some(inbox) = control
-            .get_control::<InboxState>(&key, &params, true)
-            .await?
-        else {
+        let address = Address::new(contracts::INBOX.hash(), &params);
+        let Some(inbox) = get_state::<InboxState>(control, &address, &params).await? else {
             tracing::warn!("inbox shard {shard} is gone; publishing it again");
             return self.publish_inbox(shard, control).await;
         };
@@ -395,7 +398,9 @@ impl Provider {
         )?;
         files::write_atomic(&self.epoch_path(shard), next.to_string().as_bytes())?;
         let advance = self.empty_inbox(shard, next);
-        control.update_control(key, &advance).await
+        control
+            .update(contract_key(&address), to_canonical(&advance))
+            .await
     }
 
     async fn serve_pin(
@@ -453,8 +458,8 @@ impl Provider {
         if known {
             // `publish` PUT it when this connection started, or we did below.
             let params = self.outbox_params(&id).to_bytes();
-            let key = contracts::key(&contracts::OUTBOX.hash(), &params);
-            control.update_control(key, &addition).await
+            let key = contract_key(&Address::new(contracts::OUTBOX.hash(), &params));
+            control.update(key, to_canonical(&addition)).await
         } else {
             self.publish_outbox(&id, &merged, control).await
         }

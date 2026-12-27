@@ -3,7 +3,8 @@ name = "freenet-cas-types"
 description = "Records, encodings and merge rules of the Freenet CAS protocol"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# freenet-git supports 1.87.
+rust-version = "1.87"
 license.workspace = true
 publish.workspace = true
 
